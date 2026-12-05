@@ -99,8 +99,15 @@ func TestValidationErrors(t *testing.T) {
 
 func TestExampleConfigsAreValid(t *testing.T) {
 	for _, path := range []string{"../../config.example.yaml", "../../deploy/gateway.yaml"} {
-		if _, err := Load(path); err != nil {
+		c, err := Load(path)
+		if err != nil {
 			t.Errorf("%s: %v", path, err)
+			continue
+		}
+		for target := range c.Pricing {
+			if !slices.Contains(c.Targets(), target) {
+				t.Errorf("%s: %s is priced but not callable; add it to a route or its provider's models", path, target)
+			}
 		}
 	}
 }
