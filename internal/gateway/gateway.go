@@ -1,0 +1,109 @@
+// Package gateway is the HTTP front door: it wires request handling to the
+// provider adapters.
+package gateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"sort"
+	"time"
+
+	"github.com/danleong1/llm-gateway/internal/config"
+	"github.com/danleong1/llm-gateway/internal/providers"
+	"github.com/danleong1/llm-gateway/internal/providers/openaicompat"
+)
+
+const maxBodyBytes = 10 << 20
+
+type Gateway struct {
+	cfg       *config.Config
+	providers map[string]providers.Provider
+	log       *slog.Logger
+}
+
+func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
+	client := newHTTPClient(cfg.Timeouts.Connect)
+	ps := make(map[string]providers.Provider, len(cfg.Providers))
+	for name, pc := range cfg.Providers {
+		switch pc.Type {
+		case "openai":
+			ps[name] = openaicompat.New(name, pc.BaseURL, pc.APIKey(), client)
+		default:
+			return nil, fmt.Errorf("provider %q: unsupported type %q", name, pc.Type)
+		}
+	}
+	return &Gateway{cfg: cfg, providers: ps, log: log}, nil
+}
+
+// newHTTPClient returns one shared, pooled client for all upstream calls. There is
+// no overall client timeout: streams can run for minutes, so deadlines come
+// from per-attempt contexts instead.
+func newHTTPClient(connect time.Duration) *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 2 * connect,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        256,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     90 * time.Second,
+	}}
+}
+
+func (g *Gateway) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/chat/completions", g.serveChat)
+	mux.HandleFunc("GET /v1/models", g.serveModels)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	return mux
+}
+
+// target is one concrete upstream model a request can be sent to.
+type target struct {
+	name     string // "provider/model"
+	provider providers.Provider
+	model    string
+}
+
+// resolve maps the client's model to targets: a logical route ("smart") gives
+// its configured chain; "provider/model" addresses one target directly.
+func (g *Gateway) resolve(model string) ([]target, error) {
+	names := []string{model}
+	if r, ok := g.cfg.Routes[model]; ok {
+		names = r.Targets
+	}
+	out := make([]target, 0, len(names))
+	for _, n := range names {
+		prov, m, ok := config.SplitTarget(n)
+		p, found := g.providers[prov]
+		if !ok || !found || m == "" {
+			return nil, fmt.Errorf("unknown model %q", model)
+		}
+		out = append(out, target{name: n, provider: p, model: m})
+	}
+	return out, nil
+}
+
+func (g *Gateway) serveModels(w http.ResponseWriter, _ *http.Request) {
+	type model struct {
+		ID      string `json:"id"`
+		Object  string `json:"object"`
+		OwnedBy string `json:"owned_by"`
+	}
+	ids := make([]string, 0, len(g.cfg.Routes))
+	for name := range g.cfg.Routes {
+		ids = append(ids, name)
+	}
+	sort.Strings(ids)
+	data := make([]model, 0, len(ids))
+	for _, id := range ids {
+		data = append(data, model{ID: id, Object: "model", OwnedBy: "llm-gateway"})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
+}
