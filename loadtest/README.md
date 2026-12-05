@@ -12,6 +12,7 @@ All traffic goes to the two mock providers. The load-test keys may only use the 
   |---|---|---|
   | `gateway` | 8080 | gateway replica 1 |
   | `gateway-2` | 8081 | gateway replica 2, same config and Redis |
+  | `lb` | 8000 | nginx over both replicas (only with `GW1=http://localhost:8000`) |
   | `mock` | 9000 | primary mock (`/admin/faults`) |
   | `mock-b` | 9001 | fallback mock |
   | `redis` | 6380 | shared limits and budgets |
@@ -34,7 +35,13 @@ Dev keys and teams (in `deploy/gateway.yaml`, stored as sha256 hashes):
 ./loadtest/run.sh overhead           # or one or more of: overhead failover ablation host ratelimit
 ```
 
-`run.sh` writes to `loadtest/results/` (override with `RESULTS_DIR`): a text report `<test>.txt` from each script, k6's `--summary-export` JSON `<test>.k6-summary.json`, and `runs.log` with the UTC start and end of every run and its exit code. A threshold failure makes k6 exit non-zero; `run.sh` carries on with the other tests and exits 1 at the end.
+`run.sh` writes to `loadtest/results/` (override with `RESULTS_DIR`): a text report `<test>.txt` from each script, k6's `--summary-export` JSON `<test>.k6-summary.json`, and `runs.log` with the UTC start and end of every run and its exit code. `LABEL` adds a suffix to the overhead and ratelimit result names, so a re-run keeps the earlier files; the final-build results were made with:
+
+```bash
+LABEL=final ./loadtest/run.sh overhead ratelimit
+RATES=4000,5000 STAGE=20s LABEL=saturation-final ./loadtest/run.sh overhead
+GW1=http://localhost:8000 RATES=1000 LABEL=lb-final ./loadtest/run.sh overhead   # through the load balancer
+``` A threshold failure makes k6 exit non-zero; `run.sh` carries on with the other tests and exits 1 at the end.
 
 Each script also runs on its own with `k6 run`, as shown below. Scripts that change mock faults restore the previous faults in `teardown`.
 

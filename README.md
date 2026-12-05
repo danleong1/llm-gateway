@@ -102,8 +102,8 @@ The script makes the mock fail every request. The first 20 requests show `X-Gate
 
 Measured with k6 on one laptop against the compose stack, with a zero-latency mock upstream ([full results and method](docs/BENCHMARKS.md), scripts in [`loadtest/`](loadtest/README.md)):
 
-- **Overhead:** at 100 to 3,000 req/s the gateway adds at most 1.0 ms p50 and 7.6 ms p99 over calling the upstream directly, with 0 errors in 396k requests.
-- **Distributed limits:** 200 concurrent requests split across two replicas against a 25 RPM key admit exactly 25, every run; budgets never overspend.
+- **Overhead (final build):** at 100 to 3,000 req/s the gateway adds at most 1.38 ms p50 and 4.80 ms p99 over calling the upstream directly, with 0 failed requests in 396,008. Through the nginx load balancer at 1,000 req/s: 0.02 ms p50 and 0.07 ms p99 (non-streaming). Streaming tops out between 4,000 and 5,000 req/s on the laptop.
+- **Distributed limits:** 200 concurrent requests split across two replicas against a 25 RPM key admit exactly 25, in 3 of 3 runs on the first build and 3 of 3 on the final one; a $0.01 budget never overspends (9,696 of 10,000 micro-dollars, every hold settled).
 - **Failover:** with 30% primary errors and a healthy fallback, 100% of requests succeed at 1.30x upstream load (90.3% at 1.20x before the first failover stopped counting as a retry); a primary that goes down mid-window is cut off after 20 requests (0.1 s at 200 req/s, against 2.9 s and 465 failed requests with the old tumbling window), with 0 failed requests.
 - **Routing:** with a primary that takes 200 ms, `least_latency` serves 99.97% of requests from the fast fallback (p99 3.9 ms against 214 ms).
 

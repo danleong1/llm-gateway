@@ -1,0 +1,352 @@
+{
+    "root_group": {
+        "name": "",
+        "path": "",
+        "id": "d41d8cd98f00b204e9800998ecf8427e",
+        "groups": {},
+        "checks": {
+            "status 200": {
+                "name": "status 200",
+                "path": "::status 200",
+                "id": "fad9fa412b86fcb03bee97c80dcd61f1",
+                "passes": 122002,
+                "fails": 0
+            },
+            "complete body": {
+                "passes": 122002,
+                "fails": 0,
+                "name": "complete body",
+                "path": "::complete body",
+                "id": "c18c0faec4bd730046ccef53666c702d"
+            },
+            "served by mock": {
+                "name": "served by mock",
+                "path": "::served by mock",
+                "id": "2b8a4911c43e2aaea2cff297a6082926",
+                "passes": 122002,
+                "fails": 0
+            }
+        }
+    },
+    "metrics": {
+        "dropped_iterations{scenario:gateway_nonstream_1000}": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count<300": false
+            }
+        },
+        "http_req_blocked": {
+            "min": 0,
+            "p(50)": 0.002,
+            "p(95)": 0.004,
+            "p(99)": 0.006,
+            "max": 1.297,
+            "avg": 0.0022752278539138896
+        },
+        "checks{scenario:direct_nonstream_1000}": {
+            "passes": 90000,
+            "fails": 0,
+            "thresholds": {
+                "rate>0.99": false
+            },
+            "value": 1
+        },
+        "http_req_failed{scenario:direct_nonstream_1000}": {
+            "passes": 0,
+            "fails": 30000,
+            "thresholds": {
+                "rate<0.01": false
+            },
+            "value": 0
+        },
+        "http_reqs{scenario:direct_nonstream_1000}": {
+            "count": 30000,
+            "rate": 199.98960987313507,
+            "thresholds": {
+                "count>=29700": false
+            }
+        },
+        "dropped_iterations": {
+            "count": 0,
+            "rate": 0
+        },
+        "checks{scenario:gateway_stream_1000}": {
+            "passes": 90003,
+            "fails": 0,
+            "thresholds": {
+                "rate>0.99": false
+            },
+            "value": 1
+        },
+        "vus_max": {
+            "value": 100,
+            "min": 100,
+            "max": 100
+        },
+        "http_req_failed{scenario:gateway_stream_1000}": {
+            "passes": 0,
+            "fails": 30001,
+            "thresholds": {
+                "rate<0.01": false
+            },
+            "value": 0
+        },
+        "http_req_waiting": {
+            "avg": 0.497853878434195,
+            "min": 0.142,
+            "p(50)": 0.463,
+            "p(95)": 0.68,
+            "p(99)": 1.324,
+            "max": 18.497
+        },
+        "http_reqs{scenario:direct_stream_1000}": {
+            "rate": 199.99627619346418,
+            "count": 30001,
+            "thresholds": {
+                "count>=29700": false
+            }
+        },
+        "data_sent": {
+            "count": 30257504,
+            "rate": 201706.2140231608
+        },
+        "http_req_failed": {
+            "fails": 122008,
+            "passes": 0,
+            "value": 0
+        },
+        "http_reqs": {
+            "count": 122008,
+            "rate": 813.3444107133821
+        },
+        "http_req_duration{scenario:direct_nonstream_1000}": {
+            "p(50)": 0.623,
+            "p(95)": 0.722,
+            "p(99)": 1.0550099999999998,
+            "max": 9.249,
+            "avg": 0.5618150333333333,
+            "min": 0.17,
+            "thresholds": {
+                "p(99)<1000": false
+            }
+        },
+        "http_reqs{scenario:gateway_nonstream_1000}": {
+            "rate": 199.98960987313507,
+            "count": 30000,
+            "thresholds": {
+                "count>=29700": false
+            }
+        },
+        "vus": {
+            "max": 1,
+            "value": 1,
+            "min": 0
+        },
+        "dropped_iterations{scenario:direct_nonstream_1000}": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count<300": false
+            }
+        },
+        "dropped_iterations{scenario:direct_stream_1000}": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count<300": false
+            }
+        },
+        "http_req_duration{scenario:gateway_stream_1000}": {
+            "avg": 0.7165152161594657,
+            "min": 0.547,
+            "p(50)": 0.681,
+            "p(95)": 0.891,
+            "p(99)": 1.268,
+            "max": 10.988,
+            "thresholds": {
+                "p(99)<50": false
+            }
+        },
+        "http_req_failed{scenario:direct_stream_1000}": {
+            "passes": 0,
+            "fails": 30001,
+            "thresholds": {
+                "rate<0.01": false
+            },
+            "value": 0
+        },
+        "checks{scenario:direct_stream_1000}": {
+            "fails": 0,
+            "passes": 90003,
+            "thresholds": {
+                "rate>0.99": false
+            },
+            "value": 1
+        },
+        "http_req_tls_handshaking": {
+            "max": 0,
+            "avg": 0,
+            "min": 0,
+            "p(50)": 0,
+            "p(95)": 0,
+            "p(99)": 0
+        },
+        "data_received": {
+            "rate": 2167556.0615707478,
+            "count": 325150301
+        },
+        "iterations": {
+            "count": 122002,
+            "rate": 813.3044127914075
+        },
+        "http_req_duration": {
+            "p(50)": 0.645,
+            "p(95)": 0.888,
+            "p(99)": 1.79,
+            "max": 18.541,
+            "avg": 0.6590192856206106,
+            "min": 0.17
+        },
+        "http_req_duration{scenario:gateway_nonstream_1000}": {
+            "max": 18.541,
+            "avg": 0.6581643333333351,
+            "min": 0.458,
+            "p(50)": 0.641,
+            "p(95)": 0.731,
+            "p(99)": 1.12001,
+            "thresholds": {
+                "p(99)<50": false
+            }
+        },
+        "iteration_duration": {
+            "max": 19.264208,
+            "avg": 0.726168430927354,
+            "min": 0.219208,
+            "p(50)": 0.704333,
+            "p(95)": 0.9514148999999997,
+            "p(99)": 1.9232878299999996
+        },
+        "http_req_failed{scenario:gateway_nonstream_1000}": {
+            "fails": 30000,
+            "passes": 0,
+            "thresholds": {
+                "rate<0.01": false
+            },
+            "value": 0
+        },
+        "http_req_waiting{scenario:direct_stream_1000}": {
+            "p(95)": 0.441,
+            "p(99)": 0.597,
+            "max": 4.905,
+            "avg": 0.31614586180460535,
+            "min": 0.142,
+            "p(50)": 0.301,
+            "thresholds": {
+                "p(99)<1000": false
+            }
+        },
+        "http_req_sending": {
+            "avg": 0.008233746967402651,
+            "min": 0.002,
+            "p(50)": 0.006,
+            "p(95)": 0.016,
+            "p(99)": 0.02,
+            "max": 0.296
+        },
+        "http_req_receiving": {
+            "max": 4.915,
+            "avg": 0.15293166021899327,
+            "min": 0.006,
+            "p(50)": 0.042,
+            "p(95)": 0.437,
+            "p(99)": 0.734
+        },
+        "dropped_iterations{scenario:gateway_stream_1000}": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count<300": false
+            }
+        },
+        "checks": {
+            "passes": 366006,
+            "fails": 0,
+            "value": 1
+        },
+        "http_req_connecting": {
+            "avg": 0.00015139171201888408,
+            "min": 0,
+            "p(50)": 0,
+            "p(95)": 0,
+            "p(99)": 0,
+            "max": 0.505
+        },
+        "http_reqs{scenario:gateway_stream_1000}": {
+            "count": 30001,
+            "rate": 199.99627619346418,
+            "thresholds": {
+                "count>=29700": false
+            }
+        },
+        "http_req_duration{scenario:direct_stream_1000}": {
+            "avg": 0.631469851004962,
+            "min": 0.269,
+            "p(50)": 0.603,
+            "p(95)": 0.94,
+            "p(99)": 1.23,
+            "max": 6.342,
+            "thresholds": {
+                "p(99)<1000": false
+            }
+        },
+        "checks{scenario:gateway_nonstream_1000}": {
+            "fails": 0,
+            "passes": 90000,
+            "thresholds": {
+                "rate>0.99": false
+            },
+            "value": 1
+        },
+        "http_req_waiting{scenario:gateway_stream_1000}": {
+            "p(95)": 0.569,
+            "p(99)": 0.921,
+            "max": 9.027,
+            "avg": 0.46727759074698133,
+            "min": 0.361,
+            "p(50)": 0.44,
+            "thresholds": {
+                "p(99)<1000": false
+            }
+        },
+        "http_req_duration{expected_response:true}": {
+            "p(50)": 0.645,
+            "p(95)": 0.888,
+            "p(99)": 1.79,
+            "max": 18.541,
+            "avg": 0.6590192856206106,
+            "min": 0.17
+        }
+    },
+    "setup_data": {
+        "saved": {
+            "a": {
+                "ttft_ms": 0,
+                "error_rate": 0,
+                "error_status": 503,
+                "fail_after_tokens": 0,
+                "latency_ms": 0,
+                "tokens_per_sec": 0
+            },
+            "b": {
+                "error_rate": 0,
+                "error_status": 503,
+                "fail_after_tokens": 0,
+                "latency_ms": 0,
+                "tokens_per_sec": 200,
+                "ttft_ms": 0
+            }
+        },
+        "startUTC": "2026-12-05T23:38:53.208Z"
+    }
+}

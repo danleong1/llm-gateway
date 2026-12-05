@@ -1,0 +1,37 @@
+gateway overhead (stage 30s, mock at zero latency; latencies in ms)
+
+mode       rate  path     achieved rps  err %   dropped  p50     p95     p99     max      ttfb p50  ttfb p99 
+nonstream  1000  direct   1000.0        0.00    0        0.62    0.72    1.06    9.25     -         -        
+nonstream  1000  gateway  1000.0        0.00    0        0.64    0.73    1.12    18.54    -         -        
+stream     1000  direct   1000.0        0.00    0        0.60    0.94    1.23    6.34     0.30      0.60     
+stream     1000  gateway  1000.0        0.00    0        0.68    0.89    1.27    10.99    0.44      0.92     
+
+overhead = gateway - direct (ms)
+mode       rate  p50     p95     p99    
+nonstream  1000  0.02    0.01    0.07   
+stream     1000  0.08    -0.05   0.04   
+
+run: 2026-12-05T23:38:53.208Z -> 2026-12-05T23:41:23.245Z
+thresholds: ALL PASSED
+  PASS  checks{scenario:direct_nonstream_1000}: rate>0.99
+  PASS  checks{scenario:direct_stream_1000}: rate>0.99
+  PASS  checks{scenario:gateway_nonstream_1000}: rate>0.99
+  PASS  checks{scenario:gateway_stream_1000}: rate>0.99
+  PASS  dropped_iterations{scenario:direct_nonstream_1000}: count<300
+  PASS  dropped_iterations{scenario:direct_stream_1000}: count<300
+  PASS  dropped_iterations{scenario:gateway_nonstream_1000}: count<300
+  PASS  dropped_iterations{scenario:gateway_stream_1000}: count<300
+  PASS  http_req_duration{scenario:direct_nonstream_1000}: p(99)<1000
+  PASS  http_req_duration{scenario:direct_stream_1000}: p(99)<1000
+  PASS  http_req_duration{scenario:gateway_nonstream_1000}: p(99)<50
+  PASS  http_req_duration{scenario:gateway_stream_1000}: p(99)<50
+  PASS  http_req_failed{scenario:direct_nonstream_1000}: rate<0.01
+  PASS  http_req_failed{scenario:direct_stream_1000}: rate<0.01
+  PASS  http_req_failed{scenario:gateway_nonstream_1000}: rate<0.01
+  PASS  http_req_failed{scenario:gateway_stream_1000}: rate<0.01
+  PASS  http_req_waiting{scenario:direct_stream_1000}: p(99)<1000
+  PASS  http_req_waiting{scenario:gateway_stream_1000}: p(99)<1000
+  PASS  http_reqs{scenario:direct_nonstream_1000}: count>=29700
+  PASS  http_reqs{scenario:direct_stream_1000}: count>=29700
+  PASS  http_reqs{scenario:gateway_nonstream_1000}: count>=29700
+  PASS  http_reqs{scenario:gateway_stream_1000}: count>=29700

@@ -1,6 +1,6 @@
 # Benchmarks
 
-Load-test results for the gateway, measured with the k6 scripts in [`loadtest/`](../loadtest/README.md) against the Docker Compose stack on one laptop. Every number below is copied from the k6 output in [`loadtest/results/`](../loadtest/results/) (`<test>.txt` reports, `<test>.k6-summary.json`, and `runs.log` for run times and exit codes).
+Load-test results for the gateway, measured with the k6 scripts in [`loadtest/`](../loadtest/README.md) against the Docker Compose stack on one laptop. Every number below is copied from the k6 output in [`loadtest/results/`](../loadtest/results/) (`<test>.txt` reports, `<test>.k6-summary.json`, and `runs.log` for run times and exit codes), or from the gateways' `/metrics` and logs where a paragraph says so.
 
 All runs were on 2026-12-05 (UTC). Traffic went only to the two mock providers (`bench` route: `mock/mock-large` → `mock-b/mock-large`), never to Ollama or a cloud provider.
 
@@ -11,13 +11,60 @@ All runs were on 2026-12-05 (UTC). Traffic went only to the two mock providers (
 | Machine | Apple M5, 10 cores, 32 GiB RAM (`hw.memsize` 34359738368), macOS 26.6 (25G72) |
 | Docker | Docker Desktop, engine 29.9.2; VM limited to 10 CPUs and 7.75 GiB |
 | Load generator | k6 v2.4.0, on the same laptop (outside Docker) |
-| Gateway | image built 2026-12-05T21:58Z from commit `00d0e98` plus uncommitted lint-only changes then in the working tree; `deploy/gateway.yaml`. Later commits (up to `f358f1c`) changed budgets and routing; the configs here were re-checked on that build (smoke tests and one `ratelimit.js` run passed) but the numbers were not re-measured |
+| Gateway, final build ([section 0](#0-final-build)) | image built 2026-12-05T23:17:58Z from commit `24671c1` (every feature merged: Postgres store and ledger, sliding-window breaker shared over Redis, routing strategies, hedging); both replicas, and the nginx load balancer from the next commit |
+| Gateway, sections 1–3 | image built 2026-12-05T21:58Z from commit `00d0e98` plus uncommitted lint-only changes then in the working tree; `deploy/gateway.yaml`. Later commits (up to `f358f1c`) changed budgets and routing; the configs here were re-checked on that build (smoke tests and one `ratelimit.js` run passed) but the numbers were not re-measured |
 | Upstream | `cmd/mock-provider`, set to zero latency (`latency_ms`, `ttft_ms`, `tokens_per_sec` all 0) except where noted |
 | Request | `{"model": "bench", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}`; mock returns 20 completion tokens |
 
 Every request through the gateway did the full production path: key lookup, one Redis Lua call for the rate limit, one for the budget hold, the upstream call, one Redis call to settle the budget (and one to reconcile TPM where a team has a TPM limit), an OTLP span batch to Jaeger, Prometheus metrics, and one JSON access-log line.
 
 Requests go k6 → Docker Desktop port forward → container. "Direct" requests do that hop once (to the mock); "gateway" requests do it once and then one more container-to-container hop (gateway → mock) plus the Redis calls.
+
+## 0. Final build
+
+Re-run on the final build with the same scripts and rates as sections 1 and 3, results with a `-final` suffix in [`loadtest/results/`](../loadtest/results/). Sections 1–3 below are kept as history; the failover numbers of section 2b were measured on a host build of the same breaker and retry code.
+
+| Run | UTC window | Result |
+|---|---|---|
+| `overhead-final` | 2026-12-05T23:23:32Z → 23:35:22Z | all thresholds passed |
+| `overhead-saturation-final` | 23:35:22Z → 23:38:53Z | 3 thresholds failed at 5,000 req/s streaming (expected, exit 99) |
+| `overhead-lb-final` (through nginx, `:8000`) | 23:38:53Z → 23:41:23Z | all thresholds passed |
+| `ratelimit-1-final`, `-2-final`, `-3-final` | 23:41:23Z → 23:41:24Z | all thresholds passed |
+
+**Overhead** (`LABEL=final ./loadtest/run.sh overhead`): 396,008 requests through gateway 1 and 396,006 direct, 0 failed requests, 0 failed checks, 0 dropped iterations. Gateway minus direct, in ms:
+
+| Rate (req/s) | Non-streaming p50 | p95 | p99 | Streaming p50 | p95 | p99 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 1.38 | 1.77 | 2.02 | 1.37 | 1.89 | 1.56 |
+| 500 | 0.47 | 1.01 | 1.20 | −0.00 | −0.40 | −0.44 |
+| 1,000 | 0.18 | 0.03 | 0.31 | 0.02 | −0.07 | 0.15 |
+| 2,000 | 0.17 | 0.17 | 0.48 | 0.48 | 0.83 | 1.37 |
+| 3,000 | 0.30 | 0.46 | 0.92 | 1.19 | 2.41 | 4.80 |
+
+Raw gateway latencies (ms), with the direct path in brackets:
+
+| Rate | Non-streaming p50 | p99 | Streaming p50 | p99 | Streaming TTFB p99 |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 2.06 (0.68) | 3.19 (1.17) | 3.30 (1.94) | 5.00 (3.44) | 2.93 (1.38) |
+| 500 | 1.11 (0.64) | 2.18 (0.97) | 1.12 (1.13) | 1.94 (2.38) | 1.16 (0.86) |
+| 1,000 | 0.59 (0.41) | 1.10 (0.79) | 0.64 (0.62) | 1.39 (1.24) | 0.94 (0.65) |
+| 2,000 | 0.43 (0.26) | 0.91 (0.44) | 0.78 (0.30) | 1.98 (0.61) | 1.34 (0.35) |
+| 3,000 | 0.46 (0.16) | 1.23 (0.30) | 1.48 (0.29) | 5.69 (0.89) | 4.17 (0.53) |
+
+Against the first build (section 1), the worst p99 overhead from 100 to 3,000 req/s fell from 7.57 ms (non-streaming, 2,000 req/s) to 4.80 ms (streaming, 3,000 req/s); the worst p50 overhead was 1.38 ms (non-streaming, 100 req/s) against 1.01 ms. The final build does more per request (a ledger row for every request, through Postgres `COPY`), and each number is one 30 s stage on a shared laptop, so read both as "about a millisecond at p50, a few at p99". Gateway 1's ledger wrote one row for every request it served: 788,122 rows for 788,122 requests from its restart at 23:22Z through the three overhead runs, 0 flush errors, queue depth 0 afterwards.
+
+**Saturation** (`RATES=4000,5000 STAGE=20s`): non-streaming held 5,000 req/s (gateway p50 0.67 ms, p99 4.08 ms, 0 dropped). Streaming held 4,000 req/s (p50 3.29 ms, p99 18.89 ms); at 5,000 req/s the gateway path fell behind (4,948.1 achieved, 1,038 dropped iterations, p50 12.08 ms, p99 254.94 ms) while the direct path kept up (0 dropped). Same ceiling as before: between 4,000 and 5,000 streaming req/s for the whole laptop setup.
+
+**Through the load balancer** (`GW1=http://localhost:8000 RATES=1000`, nginx round-robin over both replicas), overhead over the direct path, in ms:
+
+| Mode | Rate | Achieved req/s | LB + gateway p50 | p99 | Direct p50 | p99 | Overhead p50 / p95 / p99 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| non-streaming | 1,000 | 1000.0 | 0.64 | 1.12 | 0.62 | 1.06 | 0.02 / 0.01 / 0.07 |
+| streaming | 1,000 | 1000.0 | 0.68 | 1.27 | 0.60 | 1.23 | 0.08 / −0.05 / 0.04 |
+
+At 1,000 req/s the extra nginx hop was within noise of gateway 1 alone in the main run (overhead p50 / p99 there: 0.18 / 0.31 ms non-streaming, 0.02 / 0.15 ms streaming). Each replica took half the rate, which probably offsets the hop's cost.
+
+**Distributed limits** (`LABEL=final ./loadtest/run.sh ratelimit`, Redis state reset before each run): every run admitted exactly 25 of 200 concurrent requests against the 25 RPM key (replica split 14/11, 13/12, 16/9; 175 got 429, bursts started within 0–27 ms), and 32 of 200 against the $0.01 budget at 9,696 micro-dollars of real cost (168 got 402); Redis showed `reserved 0 spent 9696` after each run. Identical to section 3.
 
 ## 1. Gateway overhead
 
