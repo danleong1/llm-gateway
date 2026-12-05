@@ -12,6 +12,7 @@ func TestMicros(t *testing.T) {
 		{"whole micro-dollars", Price{Input: 3, Output: 15}, 1000, 100, 4500},
 		{"fraction rounds up", Price{Input: 0.15, Output: 0.6}, 7, 0, 2},
 		{"one token at a sub-micro price", Price{Input: 0.075}, 1, 0, 1},
+		{"exact result is not rounded up", Price{Input: 1.1}, 100, 0, 110},
 		{"exact sum of fractions", Price{Input: 0.25, Output: 0.75}, 2, 2, 2},
 		{"no tokens", Price{Input: 3, Output: 15}, 0, 0, 0},
 		{"free model", Price{}, 1000, 1000, 0},

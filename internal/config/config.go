@@ -4,6 +4,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -70,7 +71,7 @@ type Team struct {
 }
 
 // BudgetMicros is the monthly budget in micro-dollars.
-func (t *Team) BudgetMicros() int64 { return int64(t.MonthlyBudgetUSD * 1_000_000) }
+func (t *Team) BudgetMicros() int64 { return int64(math.Round(t.MonthlyBudgetUSD * 1_000_000)) }
 
 // Key is a virtual API key. Only its SHA-256 hash is stored.
 type Key struct {

@@ -121,3 +121,17 @@ routes:
 		t.Errorf("Targets() = %v, want %v", got, want)
 	}
 }
+
+// Budgets in cents must convert exactly: truncating the float product loses a
+// micro-dollar on values like $2.01.
+func TestBudgetMicrosIsExact(t *testing.T) {
+	for _, tc := range []struct {
+		usd  float64
+		want int64
+	}{{0, 0}, {0.05, 50_000}, {2.01, 2_010_000}, {4.35, 4_350_000}, {1000.07, 1_000_070_000}} {
+		team := Team{MonthlyBudgetUSD: tc.usd}
+		if got := team.BudgetMicros(); got != tc.want {
+			t.Errorf("BudgetMicros(%v) = %d, want %d", tc.usd, got, tc.want)
+		}
+	}
+}

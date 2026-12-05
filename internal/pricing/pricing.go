@@ -10,9 +10,15 @@ type Price struct {
 }
 
 // Micros returns the cost in micro-dollars, rounded up so estimates never
-// undercount. USD per 1M tokens equals micro-dollars per token.
+// undercount. USD per 1M tokens equals micro-dollars per token; prices are
+// taken to the nano-dollar per token so the sum is exact integer arithmetic.
 func (p Price) Micros(in, out int) int64 {
-	return int64(math.Ceil(float64(in)*p.Input + float64(out)*p.Output))
+	nanos := int64(in)*nanosPerToken(p.Input) + int64(out)*nanosPerToken(p.Output)
+	return (nanos + 999) / 1000
+}
+
+func nanosPerToken(usdPerMillion float64) int64 {
+	return int64(math.Round(usdPerMillion * 1000))
 }
 
 // Table maps "provider/model" to its price. Unknown targets are free, which
