@@ -1,8 +1,10 @@
-// Package gateway is the HTTP front door: it wires request handling to the
-// provider adapters.
+// Package gateway is the HTTP front door: it authenticates callers, enforces
+// rate limits and budgets, and forwards requests along a target chain with
+// failover.
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -20,7 +22,10 @@ import (
 	"github.com/danleong1/llm-gateway/internal/providers/openaicompat"
 	"github.com/danleong1/llm-gateway/internal/ratelimit"
 	"github.com/danleong1/llm-gateway/internal/router"
+	"github.com/danleong1/llm-gateway/internal/telemetry"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const maxBodyBytes = 10 << 20
@@ -29,9 +34,12 @@ type Gateway struct {
 	cfg       *config.Config
 	auth      *auth.Authenticator
 	providers map[string]providers.Provider
+	rdb       *redis.Client
 	limiter   *ratelimit.Limiter // nil when Redis is not configured
 	budgets   *budget.Monthly    // nil when Redis is not configured
 	retries   *router.RetryBudget
+	m         *telemetry.Metrics
+	tracer    trace.Tracer
 	log       *slog.Logger
 
 	mu       sync.Mutex
@@ -40,8 +48,9 @@ type Gateway struct {
 
 // Options carries the gateway's external dependencies.
 type Options struct {
-	Redis  *redis.Client // optional; without it there are no rate limits or budgets
-	Logger *slog.Logger
+	Redis   *redis.Client      // optional; without it there are no rate limits or budgets
+	Metrics *telemetry.Metrics // optional; a fresh registry is created if nil
+	Logger  *slog.Logger
 }
 
 func New(cfg *config.Config, opts Options) (*Gateway, error) {
@@ -61,17 +70,30 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 			return nil, fmt.Errorf("provider %q: unsupported type %q", name, pc.Type)
 		}
 	}
+	if opts.Metrics == nil {
+		opts.Metrics = telemetry.NewMetrics()
+	}
 	g := &Gateway{
 		cfg:       cfg,
 		auth:      authn,
 		providers: ps,
+		rdb:       opts.Redis,
 		retries:   router.NewRetryBudget(cfg.Retry.BudgetRatio, cfg.Retry.BudgetBurst),
+		m:         opts.Metrics,
+		tracer:    otel.Tracer("llm-gateway"),
 		log:       opts.Logger,
 		breakers:  map[string]*router.Breaker{},
 	}
 	if opts.Redis != nil {
 		g.limiter = ratelimit.New(opts.Redis)
 		g.budgets = budget.NewMonthly(opts.Redis)
+	}
+	// Create breakers for configured targets up front so their state shows in
+	// metrics before the first request.
+	for _, r := range cfg.Routes {
+		for _, t := range r.Targets {
+			g.breaker(t)
+		}
 	}
 	return g, nil
 }
@@ -95,10 +117,26 @@ func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", g.serveChat)
 	mux.HandleFunc("GET /v1/models", g.serveModels)
+	mux.Handle("GET /metrics", g.m.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	mux.HandleFunc("GET /readyz", g.serveReady)
 	return mux
+}
+
+// serveReady reports whether the gateway can serve. With fail_open it can work
+// without Redis, so only fail_closed makes Redis a readiness dependency.
+func (g *Gateway) serveReady(w http.ResponseWriter, r *http.Request) {
+	if g.rdb != nil && g.cfg.Redis.FailureMode == "fail_closed" {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		if err := g.rdb.Ping(ctx).Err(); err != nil {
+			http.Error(w, "redis unreachable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 // target is one concrete upstream model a request can be sent to.
@@ -115,7 +153,10 @@ func (g *Gateway) breaker(name string) *router.Breaker {
 	defer g.mu.Unlock()
 	b, ok := g.breakers[name]
 	if !ok {
+		gauge := g.m.CircuitState.WithLabelValues(name)
+		gauge.Set(0)
 		b = router.NewBreaker(g.cfg.CircuitBreaker, func(s router.State) {
+			gauge.Set(float64(s))
 			g.log.Warn("circuit breaker state changed", "target", name, "state", s.String())
 		})
 		g.breakers[name] = b

@@ -65,6 +65,8 @@ func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, a *admission
 	if g.limiter == nil {
 		return true
 	}
+	ctx, span := g.tracer.Start(ctx, "admission")
+	defer span.End()
 	if !g.admitRate(ctx, w, a) {
 		return false
 	}
@@ -80,13 +82,18 @@ func (g *Gateway) holdBudget(ctx context.Context, w http.ResponseWriter, a *admi
 	hold, st, err := g.budgets.Reserve(ctx, team.ID, team.BudgetMicros(), g.estCostMicros(a))
 	switch {
 	case errors.Is(err, budget.ErrExceeded):
+		g.m.BudgetRejected.WithLabelValues(team.ID).Inc()
 		openai.WriteError(w, http.StatusPaymentRequired, "budget_exceeded",
 			fmt.Sprintf("team %q has reached its monthly budget of $%.2f", team.ID, team.MonthlyBudgetUSD))
 		return false
 	case err != nil:
+		g.m.RedisErrors.WithLabelValues("budget").Inc()
 		return g.redisDown(w, "budget store", err)
 	}
 	a.hold = hold
+	if st.Limit > 0 {
+		g.m.BudgetUsed.WithLabelValues(team.ID).Set(st.Used())
+	}
 	if team.SoftLimitPct > 0 && st.Used()*100 >= float64(team.SoftLimitPct) {
 		w.Header().Set("X-Gateway-Budget-Warning", fmt.Sprintf("team %s has used %.0f%% of its monthly budget", team.ID, st.Used()*100))
 	}
@@ -98,12 +105,15 @@ func (g *Gateway) admitRate(ctx context.Context, w http.ResponseWriter, a *admis
 	d, err := g.limiter.Take(ctx, all)
 	switch {
 	case errors.Is(err, ratelimit.ErrExceedsCapacity):
+		g.m.RateLimited.WithLabelValues(a.principal.Team.ID).Inc()
 		openai.WriteError(w, http.StatusTooManyRequests, "rate_limit_exceeded",
 			fmt.Sprintf("request needs ~%d tokens, more than this key's per-minute token limit; lower max_tokens", a.estTokens()))
 		return false
 	case err != nil:
+		g.m.RedisErrors.WithLabelValues("ratelimit").Inc()
 		return g.redisDown(w, "rate limiter", err)
 	case !d.Allowed:
+		g.m.RateLimited.WithLabelValues(a.principal.Team.ID).Inc()
 		secs := int(math.Ceil(d.RetryAfter.Seconds()))
 		w.Header().Set("Retry-After", strconv.Itoa(max(secs, 1)))
 		openai.WriteError(w, http.StatusTooManyRequests, "rate_limit_exceeded",
@@ -120,21 +130,24 @@ func (g *Gateway) admitRate(ctx context.Context, w http.ResponseWriter, a *admis
 // settle reconciles reservations with what the request actually used. It runs
 // after the client may have gone, so it uses a context that is not cancelled
 // with the request.
-func (g *Gateway) settle(reqCtx context.Context, a *admission, res result) {
+func (g *Gateway) settle(reqCtx context.Context, a *admission, res result) (in, out int, cost int64) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), 2*time.Second)
 	defer cancel()
-	in, out := res.tokens(a.estPrompt)
-	g.refundTokens(ctx, a, float64(a.estTokens()-(in+out)))
+	ctx, span := g.tracer.Start(ctx, "settle")
+	defer span.End()
 
+	in, out = res.tokens(a.estPrompt)
+	if res.target != nil {
+		cost = g.cfg.Pricing.Micros(res.target.name, in, out)
+	}
+	g.refundTokens(ctx, a, float64(a.estTokens()-(in+out)))
 	if a.hold != nil {
-		var cost int64
-		if res.target != nil {
-			cost = g.cfg.Pricing.Micros(res.target.name, in, out)
-		}
 		if err := g.budgets.Settle(ctx, a.hold, cost); err != nil {
+			g.m.RedisErrors.WithLabelValues("budget").Inc()
 			g.log.Warn("budget settle failed", "team", a.principal.Team.ID, "err", err)
 		}
 	}
+	return in, out, cost
 }
 
 // refundTokens returns delta tokens to the request's TPM buckets (negative
@@ -148,6 +161,7 @@ func (g *Gateway) refundTokens(ctx context.Context, a *admission, delta float64)
 		deltas[i] = delta
 	}
 	if err := g.limiter.Adjust(ctx, a.tpm, deltas); err != nil {
+		g.m.RedisErrors.WithLabelValues("ratelimit").Inc()
 		g.log.Warn("rate limit reconcile failed", "err", err)
 	}
 }

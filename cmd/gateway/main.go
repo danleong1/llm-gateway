@@ -14,6 +14,7 @@ import (
 
 	"github.com/danleong1/llm-gateway/internal/config"
 	"github.com/danleong1/llm-gateway/internal/gateway"
+	"github.com/danleong1/llm-gateway/internal/telemetry"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -33,6 +34,12 @@ func run(configPath string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	shutdownTracing, err := telemetry.InitTracing(context.Background(), "llm-gateway", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+	if err != nil {
+		return err
+	}
+	defer shutdownTracing(context.Background())
+
 	opts := gateway.Options{Logger: log}
 	if cfg.Redis.Addr != "" {
 		opts.Redis = redis.NewClient(&redis.Options{Addr: cfg.Redis.Addr})
