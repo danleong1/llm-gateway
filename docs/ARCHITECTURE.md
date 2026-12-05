@@ -29,6 +29,15 @@ How a chat request moves through the gateway, which package does what, and which
 7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`, whose first target is chosen by the route's strategy. Per attempt: spend a retry with `RetryBudget.TryRetry` if `chargesRetryBudget` says so (not for the first attempt, nor for the first move to a different target), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then run `open` in its own goroutine, which waits for the attempt's output (a full response, or a stream's first chunk) without writing to the client. On a route with `hedge_after`, an attempt with no output by then gets a hedge: the next target in the plan, started alongside it. The first attempt with output is written by `commit` (`commitStream` relays a stream); `abandon` cancels the other. Otherwise `classify` decides whether to try again.
 8. **Settle.** `settle` runs with a context detached from the client (`context.WithoutCancel`, 2s timeout). It takes usage from `result.tokens`, prices it with `pricing.Table.Micros`, refunds or charges the TPM difference with `refundTokens`, and calls `Monthly.Settle` on the hold.
 
+## Replicas and the load balancer
+
+```
+client ──> nginx lb (:8000) ──round robin──> gateway (:8080), gateway-2 (:8081) ──> providers
+                                              └── shared: Redis (limits, budgets, breaker trips), Postgres (keys, ledger)
+```
+
+Replicas keep no request state of their own, so the compose stack runs two behind nginx (`deploy/nginx/gateway-lb.conf`) without sticky sessions. Everything that must agree across replicas goes through Redis or Postgres: rate-limit buckets, budget holds and spend, shared breaker trips (`circuit_breaker.shared`), keys and the usage ledger. What stays per replica: breaker state between shared trips, the retry budget, `router.Latency`, and the key cache (`postgres.key_cache_ttl`). nginx passes a request to the other replica only when it could not connect to the first; see [CONTRIBUTING](CONTRIBUTING.md#load-balancer) for its settings.
+
 ## Package map
 
 | Package | Responsibility |

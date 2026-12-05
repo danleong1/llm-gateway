@@ -19,9 +19,10 @@ A gateway solves these once, in infrastructure, instead of in every service.
 
 ```mermaid
 flowchart LR
-    C[Client / OpenAI SDK] -->|HTTP + SSE| A
+    C[Client / OpenAI SDK] -->|HTTP + SSE| LB[nginx load balancer]
+    LB -->|round robin, passive health checks| A
 
-    subgraph GW[Gateway replica, stateless]
+    subgraph GW[Gateway replicas x2, stateless]
       A[Auth: hashed virtual key] --> L[Rate limits: RPM / TPM]
       L --> B[Budget hold]
       B --> R[Router: target chain]
@@ -57,11 +58,11 @@ Requirements: Go 1.26+, Docker, and [Ollama](https://ollama.com) on the host.
 
 ```bash
 ollama pull llama3.2
-make up          # gateway, mock provider, Redis, Postgres, Prometheus, Grafana, Jaeger
+make up          # 2 gateway replicas behind nginx, mock providers, Redis, Postgres, Prometheus, Grafana, Jaeger
 ```
 
 ```bash
-curl localhost:8080/v1/chat/completions \
+curl localhost:8000/v1/chat/completions \
   -H "Authorization: Bearer gw-dev-search" \
   -d '{"model": "local", "messages": [{"role": "user", "content": "Hello!"}]}'
 ```
@@ -70,7 +71,7 @@ Any OpenAI SDK works unmodified:
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://localhost:8080/v1", api_key="gw-dev-search")
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="gw-dev-search")
 for chunk in client.chat.completions.create(model="local", stream=True,
         messages=[{"role": "user", "content": "Count to five"}]):
     print(chunk.choices[0].delta.content or "", end="")
@@ -78,7 +79,8 @@ for chunk in client.chat.completions.create(model="local", stream=True,
 
 | | |
 |---|---|
-| Gateway | http://localhost:8080 |
+| Gateway (load balancer over both replicas) | http://localhost:8000 |
+| Replicas, direct (load tests, per-replica checks) | http://localhost:8080, http://localhost:8081 |
 | Grafana dashboard | http://localhost:3000/d/llm-gateway |
 | Jaeger traces | http://localhost:16686 |
 | Prometheus | http://localhost:9090 |
@@ -205,4 +207,4 @@ Contributing: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for setup and workflo
 - [x] Tool calling through the Anthropic adapter
 - [x] Release budget holds orphaned by a crashed replica
 - [x] Weighted and latency-aware routing, hedged requests
-- [ ] Multiple gateway replicas behind a load balancer in compose
+- [x] Multiple gateway replicas behind a load balancer in compose

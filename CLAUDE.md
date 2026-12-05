@@ -7,7 +7,7 @@ LLM gateway in Go 1.26 (`github.com/danleong1/llm-gateway`): an OpenAI-compatibl
 ## Quick Start
 
 - Prereqs: Go 1.26+, Docker, [Ollama](https://ollama.com) on the host (`ollama pull llama3.2`)
-- Full stack: `make up` (gateway, mock provider, Redis, Postgres, Prometheus, Grafana, Jaeger)
+- Full stack: `make up` (two gateway replicas behind nginx on 8000, direct on 8080/8081; mock providers, Redis, Postgres, Prometheus, Grafana, Jaeger)
 - Gateway on the host against the stack's Redis: `make run` (uses `config.example.yaml`; stop the compose gateway first, both bind 8080)
 - Smoke test: `curl localhost:8080/v1/chat/completions -H "Authorization: Bearer gw-dev-search" -d '{"model":"local","messages":[{"role":"user","content":"hi"}]}'`
 - Setup, ports and the failover demo: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)
@@ -45,7 +45,7 @@ internal/store               Postgres: migrations, teams, keys, partitioned usag
 internal/admin               /admin API for teams, keys and usage
 internal/usage               batched, non-blocking usage-ledger writer
 internal/{auth,config,openai,pricing,telemetry}
-deploy/                      docker compose, gateway.yaml, prometheus, grafana
+deploy/                      docker compose, gateway.yaml, nginx load balancer, prometheus, grafana
 scripts/failover-demo.sh     scripted failover demo
 docs/                        architecture and contributing docs
 ```

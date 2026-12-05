@@ -1,7 +1,9 @@
-# Local stack: gateway, mock provider, Redis, Postgres, Prometheus, Grafana, Jaeger.
-# For load tests (loadtest/) there is also a second gateway replica (gateway-2,
-# same config, Redis and Postgres) and a second mock provider (mock-b), so
-# failover under load never reaches Ollama or a real provider.
+# Local stack: two gateway replicas behind an nginx load balancer, mock
+# providers, Redis, Postgres, Prometheus, Grafana, Jaeger.
+# The replicas share config, Redis and Postgres. Clients use the load balancer
+# (8000); each replica keeps a direct port (8080, 8081) for load tests and
+# per-replica checks. The second mock (mock-b) is the fallback of the `bench`
+# route, so failover under load never reaches Ollama or a real provider.
 # Ollama runs natively on the host (for GPU access) and is reached at
 # host.docker.internal:11434.
 name: llm-gateway
@@ -29,7 +31,7 @@ services:
       postgres: {condition: service_healthy}
 
   # Second replica: shares Redis and Postgres, so rate limits, budgets, keys and
-  # the ledger are shared across both. Used by loadtest/ratelimit.js.
+  # the ledger are shared across both.
   gateway-2:
     build: ..
     command: ["-config", "/etc/gateway/gateway.yaml"]
@@ -49,6 +51,19 @@ services:
       mock-b: {condition: service_started}
       jaeger: {condition: service_started}
       postgres: {condition: service_healthy}
+
+  # Round robin over both replicas, with passive health checks and SSE-safe
+  # proxying: deploy/nginx/gateway-lb.conf.
+  lb:
+    image: nginx:1.30-alpine
+    ports: ["8000:8000"]
+    volumes: ["./nginx/gateway-lb.conf:/etc/nginx/conf.d/default.conf:ro"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/lb/healthz"]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+    depends_on: [gateway, gateway-2]
 
   mock:
     build: ..
