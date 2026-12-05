@@ -1,6 +1,6 @@
 # router
 
-The resilience and routing primitives `forward` uses: a circuit breaker and a latency average per target, one retry budget shared by all requests on a replica, and full-jitter backoff. All state is in memory and per replica.
+The resilience and routing primitives `forward` uses: a circuit breaker and a latency average per target, one retry budget shared by all requests on a replica, and full-jitter backoff. All state is in memory and per replica; with `circuit_breaker.shared`, replicas also open each other's breakers through Redis pub/sub (`ShareBreakers` in the gateway).
 
 ## What it decides
 
@@ -22,7 +22,8 @@ States: `Closed` → `Open` → `HalfOpen` → `Closed` (or back to `Open`).
 - **Open → HalfOpen** on the first `Allow` after `open_duration`.
 - **HalfOpen** lets `half_open_probes` requests through. All succeed → `Closed`. Any failure → `Open` again.
 - A `Record` that arrives while `Open` (a slow request started before the trip) is ignored.
-- State changes call `onChange`, which the gateway uses to set `gateway_circuit_state` and log.
+- State changes call `onChange`, which the gateway uses to set `gateway_circuit_state` and log. A trip on the breaker's own outcomes also calls `onTrip`, which the gateway uses to announce it to other replicas when `circuit_breaker.shared` is set.
+- **`OpenFor(d)`** opens the breaker for `d` because another replica's breaker for the same target opened. It does not call `onTrip` (no echo), and never shortens an open period already longer than `d`.
 
 ## Invariants
 
@@ -38,7 +39,8 @@ States: `Closed` → `Open` → `HalfOpen` → `Closed` (or back to `Open`).
 
 | Decision | Owner |
 |---|---|
-| Breaker state machine | `Breaker.Allow`, `Breaker.Record` |
+| Breaker state machine | `Breaker.Allow`, `Breaker.Record`, `Breaker.OpenFor` |
+| Sharing trips across replicas | `Gateway.publishTrip`, `Gateway.ShareBreakers` (gateway) |
 | Retry admission | `RetryBudget.TryRetry`, `RetryBudget.Refund`, `RetryBudget.OnRequest` |
 | Which attempts spend a retry | `chargesRetryBudget` (gateway) |
 | Backoff delay | `Backoff` |
@@ -54,6 +56,7 @@ States: `Closed` → `Open` → `HalfOpen` → `Closed` (or back to `Open`).
 - `TestBreakerFailedProbeReopens`
 - `TestBreakerOldFailuresAgeOut`, `TestBreakerWindowSlidesBucketByBucket`
 - `TestBreakerOpensOnConsecutiveFailures`: a success resets the run.
+- `TestBreakerOpenForAnotherReplica`: opens for the given time, not `open_duration`; a shorter `OpenFor` is ignored; `onTrip` fires only for the breaker's own trips.
 - `TestBreakerTripsSoonAfterMidWindowOutage`: with default config, a target that hard-fails after 20s at 30% errors opens within 20 failures (the tumbling window needed 160).
 - `TestBreakerNoFalseTripAtSteadyErrorRate`: 30% errors in runs of 6 for 2 minutes never open the breaker (the tumbling window tripped on the first 10 outcomes after its reset).
 - `TestRetryBudget`

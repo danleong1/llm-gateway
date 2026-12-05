@@ -33,7 +33,7 @@ How a chat request moves through the gateway, which package does what, and which
 
 | Package | Responsibility |
 |---|---|
-| `cmd/gateway` | Loads config, starts tracing, connects Redis. With `store: postgres` it also opens Postgres (`$DATABASE_URL`), migrates, creates usage partitions and inserts the config file's teams and keys that are not there yet (a first-boot seed; existing rows are never overwritten). Runs the hold sweeper, and with a store the ledger writer, budget reconciler and partition job; serves; drains on SIGTERM (30s), then stops the jobs, flushes the ledger and closes Postgres and Redis, in that order. Flag: `-config`; env `GATEWAY_ADMIN_TOKEN` enables `/admin`. |
+| `cmd/gateway` | Loads config, starts tracing, connects Redis. With `store: postgres` it also opens Postgres (`$DATABASE_URL`), migrates, creates usage partitions and inserts the config file's teams and keys that are not there yet (a first-boot seed; existing rows are never overwritten). Runs the hold sweeper and the shared-breaker subscriber, and with a store the ledger writer, budget reconciler and partition job; serves; drains on SIGTERM (30s), then stops the jobs, flushes the ledger and closes Postgres and Redis, in that order. Flag: `-config`; env `GATEWAY_ADMIN_TOKEN` enables `/admin`. |
 | `cmd/mock-provider` | OpenAI-compatible fake with runtime faults at `/admin/faults`. Flag: `-addr` (default `:9000`). |
 | `cmd/gwctl` | `genkey` and `hash <key>`; `team create\|list`, `key create\|revoke`, `usage` against the admin API (`-url`/`GATEWAY_URL`, `-token`/`GATEWAY_ADMIN_TOKEN`). |
 | `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |
@@ -88,6 +88,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | How long to wait before retrying the same target | `router.Backoff` |
 | May this target take traffic now? | `router.Breaker.Allow` |
 | Did the target fail? | `router.Breaker.Record` |
+| Open a breaker because another replica's opened (`circuit_breaker.shared`) | `Gateway.publishTrip` → Redis pub/sub → `Gateway.ShareBreakers` → `router.Breaker.OpenFor` |
 | Is an error retryable? | `classify`, on top of `providers.IsRetryable` and `providers.RetryableStatus` |
 | When a stream commits to a target | `open` (first chunk received before `timeouts.first_token`), then `commitStream` |
 | Whether to hedge, and which attempt wins | `forward` (first with output; `abandon` cancels and records the loser) |
@@ -112,3 +113,5 @@ One rule, one function. Extend the owner; do not write a second version.
 | `budget:{<team>}:<YYYY-MM>:hold_amounts` | same | Hash request ID → held micro-dollars, the amount `settleSrc` or `sweepSrc` releases. |
 
 The `{<team>}` hash tag keeps every key a script touches on one Redis Cluster slot.
+
+With `circuit_breaker.shared`, replicas also use the pub/sub channel `gateway:breaker:open` (JSON `{target, open_ms, replica}`, written by `publishTrip`, read by `ShareBreakers`). Nothing is stored.

@@ -14,6 +14,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 | `holds.go` | `SweepHolds`, the periodic release of expired budget holds; `runEvery` |
 | `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger`, `MaintainPartitions` |
 | `reconcile.go` | `ReconcileBudgets`, `reconcileBudgets`: raise Redis budget spend to the ledger sum; the first complete pass makes `serveReady` report ready |
+| `breakers.go` | `publishTrip`, `ShareBreakers`, `applyTrip`: breaker trips shared across replicas through Redis pub/sub (`circuit_breaker.shared`) |
 
 ## Admission invariants
 
@@ -39,6 +40,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 9. **Each write to the client is bounded by `timeouts.client_write`.** `serveChat` wraps the writer in `deadlineWriter`, which refreshes the connection's write deadline before every write and flush. A client that stays connected but stops reading fails a write, which cancels the request context: from there it is a client disconnect (7), so the request settles well before `budget.hold_ttl`. The bound is per write, so long streams to a reading client are unaffected.
 10. **Hedging (`hedge_after` on a route).** Each attempt runs `open` in its own goroutine. If an attempt has no output (full response, or first chunk) after `hedge_after`, `forward` starts the next target in the plan alongside it, if that is a different target, the retry budget allows one more retry (hedges are always charged) and its breaker allows it; `gateway_hedges_total{target}` counts it. At most two attempts are in flight, and hedges use up plan entries, so a request still makes at most `retry.max_attempts` attempts. The first attempt with output is committed; `abandon` cancels the other with `errLostRace`. A cancelled loser records success in its breaker (it did not fail) and outcome `lost_race`; a loser whose stream opened in the same instant is closed and recorded by `abandon`. Each attempt that failed while the other was still running is a normal failure, and a non-retryable error is returned only once neither attempt can still answer.
 11. **Only the winner is billed.** `settle` prices the winner's usage. A cancelled loser may still have cost prompt tokens upstream (providers can bill for a request cancelled after prefill started); the gateway cannot see that, so it is not charged to the team. It is a cost of hedging, bounded by the retry budget and visible as `gateway_hedges_total` times the prompt size.
+12. **Shared breaker trips are optional and best effort (`circuit_breaker.shared`, needs Redis).** When a breaker opens on its own outcomes, `publishTrip` announces the target and `open_duration` (a duration, so clock skew does not matter) on `gateway:breaker:open`, in the background so a slow Redis never holds up a request. Every replica runs `ShareBreakers` (started in `cmd/gateway` next to `SweepHolds`), which opens its own breaker for that target with `Breaker.OpenFor` and ignores its own announcements. Only opening is shared: each replica half-opens and probes on its own. A failed publish counts `gateway_redis_errors_total{op="breaker"}`; trips announced while a replica is disconnected are missed, and it still trips on its own outcomes.
 
 ## Observability invariants
 
@@ -81,6 +83,11 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestUnlistedConcreteModelIsNotFound`: route targets and provider `models` resolve; anything else is 404, never reaches an upstream and never becomes a label.
 - `TestModelsListsRoutesAndAllowedTargets`
 - `TestModelsRequiresKeyAndFollowsItsAllowlist`: no or wrong key is 401; a key with an allowlist sees only its resolvable models.
+
+`breakers_test.go` (two gateways on one miniredis):
+
+- `TestBreakerTripIsSharedWithOtherReplicas`: a trip on one replica opens the same target's breaker on the other, and only that one (seen red without the publish).
+- `TestBreakerTripsStayLocalUnlessShared`: without `shared`, `ShareBreakers` returns at once and never subscribes.
 
 `holds_test.go`:
 

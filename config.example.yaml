@@ -82,6 +82,7 @@ circuit_breaker:
   consecutive_failures: 20 # opens at once on a run of failures, whatever the window holds
   open_duration: 15s
   half_open_probes: 2
+  shared: false # true: replicas open each other's breakers through Redis pub/sub
 
 timeouts:
   connect: 2s

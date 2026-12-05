@@ -19,7 +19,7 @@ func cfg() config.CircuitBreaker {
 func TestBreakerOpensOnFailureRate(t *testing.T) {
 	c := newClock()
 	var changes []State
-	b := NewBreaker(cfg(), func(s State) { changes = append(changes, s) })
+	b := NewBreaker(cfg(), func(s State) { changes = append(changes, s) }, nil)
 	b.now = c.now
 
 	// 1 failure in 3 requests: below MinRequests, stays closed.
@@ -60,7 +60,7 @@ func TestBreakerOpensOnFailureRate(t *testing.T) {
 
 func TestBreakerFailedProbeReopens(t *testing.T) {
 	c := newClock()
-	b := NewBreaker(cfg(), nil)
+	b := NewBreaker(cfg(), nil, nil)
 	b.now = c.now
 	for i := 0; i < 4; i++ {
 		b.Allow()
@@ -76,7 +76,7 @@ func TestBreakerFailedProbeReopens(t *testing.T) {
 
 func TestBreakerOldFailuresAgeOut(t *testing.T) {
 	c := newClock()
-	b := NewBreaker(cfg(), nil)
+	b := NewBreaker(cfg(), nil, nil)
 	b.now = c.now
 	for i := 0; i < 3; i++ {
 		b.Allow()
@@ -96,7 +96,7 @@ func TestBreakerWindowSlidesBucketByBucket(t *testing.T) {
 	c := newClock()
 	conf := cfg()
 	conf.MinRequests = 100
-	b := NewBreaker(conf, nil)
+	b := NewBreaker(conf, nil, nil)
 	b.now = c.now
 	start := c.t
 	for range 10 {
@@ -116,7 +116,7 @@ func TestBreakerOpensOnConsecutiveFailures(t *testing.T) {
 	c := newClock()
 	conf := cfg()
 	conf.MinRequests, conf.ConsecutiveFailures = 1000, 3
-	b := NewBreaker(conf, nil)
+	b := NewBreaker(conf, nil, nil)
 	b.now = c.now
 	for _, ok := range []bool{false, false, true, false, false} {
 		b.Allow()
@@ -145,7 +145,7 @@ func defaultBreakerConfig(t *testing.T) config.CircuitBreaker {
 // number of failures, wherever in the window the outage starts.
 func TestBreakerTripsSoonAfterMidWindowOutage(t *testing.T) {
 	c := newClock()
-	b := NewBreaker(defaultBreakerConfig(t), nil)
+	b := NewBreaker(defaultBreakerConfig(t), nil, nil)
 	b.now = c.now
 	for i := range 400 {
 		b.Allow()
@@ -171,7 +171,7 @@ func TestBreakerTripsSoonAfterMidWindowOutage(t *testing.T) {
 // outcomes after a window boundary, even when failures arrive in runs.
 func TestBreakerNoFalseTripAtSteadyErrorRate(t *testing.T) {
 	c := newClock()
-	b := NewBreaker(defaultBreakerConfig(t), nil)
+	b := NewBreaker(defaultBreakerConfig(t), nil, nil)
 	b.now = c.now
 	for range 25 {
 		b.Allow()
@@ -187,6 +187,26 @@ func TestBreakerNoFalseTripAtSteadyErrorRate(t *testing.T) {
 			t.Fatalf("breaker opened at a steady 30%% error rate after %v", time.Duration(k+26)*50*time.Millisecond)
 		}
 		c.advance(50 * time.Millisecond)
+	}
+}
+
+func TestBreakerOpenForAnotherReplica(t *testing.T) {
+	c := newClock()
+	trips := 0
+	b := NewBreaker(cfg(), nil, func() { trips++ })
+	b.now = c.now
+	b.OpenFor(5 * time.Second)
+	b.OpenFor(time.Second) // shorter than what is left: ignored
+	if b.State() != Open || b.Allow() {
+		t.Fatal("OpenFor should open the breaker")
+	}
+	c.advance(5 * time.Second)
+	if !b.Allow() || b.State() != HalfOpen {
+		t.Fatal("the breaker should half-open after the 5s it was opened for, not open_duration")
+	}
+	b.Record(false)
+	if trips != 1 {
+		t.Errorf("onTrip called %d times, want 1: for the failed probe, not for OpenFor", trips)
 	}
 }
 

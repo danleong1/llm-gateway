@@ -52,6 +52,7 @@ type Gateway struct {
 	reconciled atomic.Bool
 	retries    *router.RetryBudget
 	intN       func(n int) int // random in [0, n), for weighted routes
+	replica    string          // random ID, so a replica ignores its own breaker announcements
 	m          *telemetry.Metrics
 	tracer     trace.Tracer
 	log        *slog.Logger
@@ -102,6 +103,7 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		store:   opts.Store,
 		retries: router.NewRetryBudget(cfg.Retry.BudgetRatio, cfg.Retry.BudgetBurst),
 		intN:    rand.IntN,
+		replica: newRequestID(),
 		m:       opts.Metrics,
 		tracer:  otel.Tracer("llm-gateway"),
 		log:     opts.Logger,
@@ -234,14 +236,19 @@ type target struct {
 }
 
 // newBreaker returns a circuit breaker for a target, reporting its state in
-// gateway_circuit_state.
+// gateway_circuit_state and, with circuit_breaker.shared, announcing its trips
+// to the other replicas.
 func (g *Gateway) newBreaker(name string) *router.Breaker {
 	gauge := g.m.CircuitState.WithLabelValues(name)
 	gauge.Set(0)
+	var onTrip func()
+	if g.cfg.CircuitBreaker.Shared && g.rdb != nil {
+		onTrip = func() { g.publishTrip(name) }
+	}
 	return router.NewBreaker(g.cfg.CircuitBreaker, func(s router.State) {
 		gauge.Set(float64(s))
 		g.log.Warn("circuit breaker state changed", "target", name, "state", s.String())
-	})
+	}, onTrip)
 }
 
 // route is what a model name resolves to: its targets in configured order and

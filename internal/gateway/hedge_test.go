@@ -149,7 +149,7 @@ func (s *fakeStream) Close() error                    { s.closed.Store(true); re
 // A losing stream can open just as the winner is chosen: abandon still closes
 // it and records its target, so a half-open probe slot is not leaked.
 func TestAbandonClosesAndRecordsAStreamThatOpenedLate(t *testing.T) {
-	b := router.NewBreaker(config.CircuitBreaker{MinRequests: 1, FailureRate: 0.5, ConsecutiveFailures: 1, HalfOpenProbes: 1}, nil)
+	b := router.NewBreaker(config.CircuitBreaker{MinRequests: 1, FailureRate: 0.5, ConsecutiveFailures: 1, HalfOpenProbes: 1}, nil, nil)
 	b.Allow()
 	b.Record(false)
 	if !b.Allow() || b.State() != router.HalfOpen {

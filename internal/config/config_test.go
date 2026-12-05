@@ -118,6 +118,7 @@ func TestValidationErrors(t *testing.T) {
 		{"unknown strategy", providers + `routes: {m: {targets: [a/x], strategy: random}}`, `unknown strategy "random"`},
 		{"weighted without weights", providers + `routes: {m: {targets: [a/x, a/y], strategy: weighted}}`, "one weight per target"},
 		{"weights for another strategy", providers + `routes: {m: {targets: [a/x], weights: [1]}}`, "only used by strategy weighted"},
+		{"shared breakers without redis", `circuit_breaker: {shared: true}`, "needs redis.addr"},
 		{"negative hedge_after", providers + `routes: {m: {targets: [a/x], hedge_after: -1s}}`, "hedge_after"},
 		{"zero weight", providers + `routes: {m: {targets: [a/x, a/y], strategy: weighted, weights: [1, 0]}}`, "positive"},
 	} {

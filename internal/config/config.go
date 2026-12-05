@@ -49,6 +49,7 @@ type CircuitBreaker struct {
 	ConsecutiveFailures int           `yaml:"consecutive_failures"` // trips at once, whatever the window holds
 	OpenDuration        time.Duration `yaml:"open_duration"`
 	HalfOpenProbes      int           `yaml:"half_open_probes"`
+	Shared              bool          `yaml:"shared"` // replicas open each other's breakers through Redis pub/sub
 }
 
 type Redis struct {
@@ -263,6 +264,9 @@ func (c *Config) validate() error {
 	}
 	if c.CircuitBreaker.ConsecutiveFailures < 0 {
 		return fmt.Errorf("circuit_breaker.consecutive_failures must be positive")
+	}
+	if c.CircuitBreaker.Shared && c.Redis.Addr == "" {
+		return fmt.Errorf("circuit_breaker.shared needs redis.addr")
 	}
 	if c.Budget.HoldTTL <= c.MaxRequestDuration() {
 		return fmt.Errorf("budget.hold_ttl %s must exceed the longest a request can run (%s)", c.Budget.HoldTTL, c.MaxRequestDuration())

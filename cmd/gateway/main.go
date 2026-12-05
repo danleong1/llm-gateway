@@ -85,6 +85,7 @@ func run(configPath string, log *slog.Logger) error {
 	defer background(gw.SweepHolds)()
 	defer background(gw.ReconcileBudgets)()
 	defer background(gw.MaintainPartitions)()
+	defer background(gw.ShareBreakers)()
 
 	errc := make(chan error, 1)
 	go func() {

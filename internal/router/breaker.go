@@ -39,6 +39,7 @@ type Breaker struct {
 	cfg      config.CircuitBreaker
 	now      func() time.Time
 	onChange func(State)
+	onTrip   func() // this breaker opened on its own outcomes, not through OpenFor
 
 	mu          sync.Mutex
 	state       State
@@ -55,8 +56,25 @@ type bucket struct {
 	total, failures int
 }
 
-func NewBreaker(cfg config.CircuitBreaker, onChange func(State)) *Breaker {
-	return &Breaker{cfg: cfg, now: time.Now, onChange: onChange}
+// NewBreaker returns a closed breaker. onChange is called on every state
+// change and onTrip when the breaker opens on its own outcomes; both run under
+// the breaker's lock and may be nil.
+func NewBreaker(cfg config.CircuitBreaker, onChange func(State), onTrip func()) *Breaker {
+	return &Breaker{cfg: cfg, now: time.Now, onChange: onChange, onTrip: onTrip}
+}
+
+// OpenFor opens the breaker for d, as another replica's breaker did for the
+// same target. A breaker already open for longer is left as it is.
+func (b *Breaker) OpenFor(d time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	openedAt := b.now().Add(d - b.cfg.OpenDuration)
+	if b.state == Open && !openedAt.After(b.openedAt) {
+		return
+	}
+	b.set(Open)
+	b.openedAt = openedAt
+	b.consecutive = 0
 }
 
 func (b *Breaker) State() State {
@@ -155,6 +173,9 @@ func (b *Breaker) trip(now time.Time) {
 	b.set(Open)
 	b.openedAt = now
 	b.consecutive = 0
+	if b.onTrip != nil {
+		b.onTrip()
+	}
 }
 
 func (b *Breaker) set(s State) {
