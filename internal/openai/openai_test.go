@@ -2,7 +2,9 @@ package openai
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -47,6 +49,33 @@ func TestParseRequestToolShapes(t *testing.T) {
 	}
 	if _, ok := r.Raw["tools"]; !ok {
 		t.Error("tools must stay in Raw for pass-through adapters")
+	}
+}
+
+// Tool definitions, assistant tool-call arguments and tool_call_id are all
+// sent to the model, so they count towards the prompt like message text.
+func TestEstimatePromptTokensCountsTools(t *testing.T) {
+	schema := `{"type":"object","properties":{"q":{"type":"string","description":"` + strings.Repeat("x", 4000) + `"}}}`
+	arguments := `{"q":"` + strings.Repeat("y", 400) + `"}`
+	r, err := ParseRequest(fmt.Appendf(nil, `{
+		"model": "m",
+		"tools": [{"type": "function", "function": {"name": "lookup", "description": "Look it up", "parameters": %s}}],
+		"messages": [
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": null, "tool_calls": [
+				{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": %q}}]},
+			{"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+		]}`, schema, arguments))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 3 +
+		4 + len("hi")/4 +
+		4 + (len("call_1")+len("lookup")+len(arguments))/4 +
+		4 + (len("call_1")+len("ok"))/4 +
+		(len("lookup")+len("Look it up")+len(schema))/4
+	if got := r.EstimatePromptTokens(); got != want {
+		t.Errorf("estimate = %d, want %d", got, want)
 	}
 }
 
