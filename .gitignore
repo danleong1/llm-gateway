@@ -1,0 +1,13 @@
+# secrets
+.env
+*.local
+*.local.yaml
+
+# build output
+/bin/
+/dist/
+
+# os / editor
+.DS_Store
+.idea/
+.vscode/
