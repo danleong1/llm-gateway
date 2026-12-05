@@ -3,11 +3,21 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/danleong1/llm-gateway/internal/openai"
 	"github.com/danleong1/llm-gateway/internal/providers"
+	"github.com/danleong1/llm-gateway/internal/router"
+)
+
+var (
+	errFirstTokenTimeout = errors.New("no first token before timeout")
+	errAttemptTimeout    = errors.New("attempt exceeded total timeout")
+	errClientGone        = errors.New("client disconnected")
 )
 
 // result is what a forwarded request produced, for settlement.
@@ -15,6 +25,7 @@ type result struct {
 	target   *target       // the target that served the response; nil if none did
 	usage    *openai.Usage // reported by the provider, when available
 	outChars int           // streamed characters, to estimate usage without a report
+	attempts int
 }
 
 // tokens returns the request's token usage: the provider's report if there is
@@ -29,67 +40,206 @@ func (r result) tokens(estPrompt int) (in, out int) {
 	return estPrompt, (r.outChars + 3) / 4
 }
 
+// attemptPlan lists which target each attempt goes to: down the chain in order,
+// wrapping around if there are more attempts than targets, so a single-target
+// route still gets retries.
+func attemptPlan(targets, maxAttempts int) []int {
+	plan := make([]int, maxAttempts)
+	for i := range plan {
+		plan[i] = i % targets
+	}
+	return plan
+}
+
+// forward sends the request down the target chain until one attempt succeeds.
+//
+// A failed attempt moves on to the next target when the error is retryable
+// (5xx, 429, timeouts, connection errors), the retry budget allows it, and
+// nothing has been written to the client yet. Targets whose circuit breaker is
+// open are skipped without an attempt. Retrying the same target waits a
+// jittered backoff; moving to a different target does not.
 func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *openai.Request, targets []target) result {
-	ctx, cancel := context.WithTimeout(ctx, g.cfg.Timeouts.Total)
+	g.retries.OnRequest()
+	var lastErr error
+	prev := -1
+	attempts := 0
+	for _, idx := range attemptPlan(len(targets), g.cfg.Retry.MaxAttempts) {
+		t := &targets[idx]
+		if attempts > 0 && !g.retries.TryRetry() {
+			break
+		}
+		if !t.breaker.Allow() {
+			if attempts > 0 {
+				g.retries.Refund()
+			}
+			if lastErr == nil {
+				lastErr = fmt.Errorf("%s: circuit open", t.name)
+			}
+			continue
+		}
+		if attempts > 0 && idx == prev {
+			if !sleepCtx(ctx, router.Backoff(attempts, g.cfg.Retry.BackoffBase, g.cfg.Retry.BackoffMax)) {
+				t.breaker.Record(true) // not the target's fault
+				break
+			}
+		}
+		attempts++
+		prev = idx
+
+		var res result
+		var err error
+		var committed bool
+		if req.Stream {
+			res, err, committed = g.tryStream(ctx, w, req, t, attempts)
+		} else {
+			res, err, committed = g.tryComplete(ctx, w, req, t, attempts)
+		}
+		res.attempts = attempts
+		if committed {
+			return res
+		}
+		lastErr = err
+		if errors.Is(err, errClientGone) {
+			return res
+		}
+		if !providers.IsRetryable(err) {
+			writeUpstreamError(w, err)
+			return res
+		}
+		g.log.Warn("upstream attempt failed", "target", t.name, "attempt", attempts, "err", err)
+	}
+
+	if attempts == 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(g.cfg.CircuitBreaker.OpenDuration.Seconds())))
+		openai.WriteError(w, http.StatusServiceUnavailable, "no_healthy_providers",
+			"every target for this model has an open circuit breaker; last error: "+errString(lastErr))
+		return result{}
+	}
+	w.Header().Set("X-Gateway-Attempts", strconv.Itoa(attempts))
+	openai.WriteError(w, http.StatusBadGateway, "all_providers_failed",
+		fmt.Sprintf("%d attempt(s) failed; last error: %s", attempts, errString(lastErr)))
+	return result{attempts: attempts}
+}
+
+func (g *Gateway) tryComplete(ctx context.Context, w http.ResponseWriter, req *openai.Request, t *target, attempt int) (result, error, bool) {
+	actx, cancel := context.WithTimeoutCause(ctx, g.cfg.Timeouts.Total, errAttemptTimeout)
 	defer cancel()
-	t := &targets[0]
-	preq := &providers.Request{Model: t.model, Body: req}
-	if req.Stream {
-		return g.stream(ctx, w, t, preq)
-	}
-	return g.complete(ctx, w, t, preq)
-}
 
-func (g *Gateway) complete(ctx context.Context, w http.ResponseWriter, t *target, req *providers.Request) result {
-	resp, err := t.provider.Chat(ctx, req)
+	resp, err := t.provider.Chat(actx, &providers.Request{Model: t.model, Body: req})
 	if err != nil {
-		writeUpstreamError(w, err)
-		return result{}
+		err = classify(ctx, actx, t, err)
+		t.breaker.Record(!providers.IsRetryable(err))
+		return result{}, err, false
 	}
+	t.breaker.Record(true)
+	setRouteHeaders(w, t, attempt)
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Gateway-Provider", t.provider.Name())
 	_, _ = w.Write(resp.Body)
-	return result{target: t, usage: resp.Usage}
+	return result{target: t, usage: resp.Usage}, nil, true
 }
 
-func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, t *target, req *providers.Request) result {
-	st, err := t.provider.Stream(ctx, req)
+// tryStream opens a stream and waits for its first chunk before committing to
+// this target. Until that first byte is sent to the client the attempt can
+// still fail over; after it, the response belongs to this target and a failure
+// can only be reported in-band as an SSE error event.
+func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *openai.Request, t *target, attempt int) (result, error, bool) {
+	actx, cancel := context.WithTimeoutCause(ctx, g.cfg.Timeouts.Total, errAttemptTimeout)
+	defer cancel()
+	sctx, scancel := context.WithCancelCause(actx)
+	defer scancel(nil)
+	ttft := time.AfterFunc(g.cfg.Timeouts.FirstToken, func() { scancel(errFirstTokenTimeout) })
+
+	st, err := t.provider.Stream(sctx, &providers.Request{Model: t.model, Body: req})
+	var first *providers.Chunk
+	if err == nil {
+		first, err = st.Next()
+		if errors.Is(err, io.EOF) {
+			err = &providers.Error{Provider: t.provider.Name(), Message: "stream ended before any output", Retryable: true}
+		}
+	}
+	if !ttft.Stop() && err == nil {
+		err = errFirstTokenTimeout // fired just as the first chunk arrived
+	}
 	if err != nil {
-		writeUpstreamError(w, err)
-		return result{}
+		if st != nil {
+			st.Close()
+		}
+		err = classify(ctx, sctx, t, err)
+		t.breaker.Record(!providers.IsRetryable(err))
+		return result{}, err, false
 	}
 	defer st.Close()
 
-	flusher, _ := w.(http.Flusher)
+	setRouteHeaders(w, t, attempt)
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
 	h.Set("X-Accel-Buffering", "no")
-	h.Set("X-Gateway-Provider", t.provider.Name())
 	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
 
 	res := result{target: t}
-	for {
-		chunk, err := st.Next()
-		if errors.Is(err, io.EOF) {
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
-			flush(flusher)
-			return res
-		}
-		if err != nil {
-			writeStreamError(w, err)
-			flush(flusher)
-			return res
-		}
+	wantUsage := req.WantsUsage()
+	for chunk := first; ; {
 		res.outChars += len(chunk.Text)
 		if chunk.Usage != nil {
 			res.usage = chunk.Usage
 		}
-		if chunk.UsageOnly && !req.Body.WantsUsage() {
-			continue
+		if !chunk.UsageOnly || wantUsage {
+			writeEvent(w, chunk.Data)
+			flush(flusher)
 		}
-		writeEvent(w, chunk.Data)
-		flush(flusher)
+
+		chunk, err = st.Next()
+		if errors.Is(err, io.EOF) {
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			flush(flusher)
+			t.breaker.Record(true)
+			return res, nil, true
+		}
+		if err != nil {
+			err = classify(ctx, sctx, t, err)
+			t.breaker.Record(!providers.IsRetryable(err))
+			if !errors.Is(err, errClientGone) {
+				writeStreamError(w, err)
+				flush(flusher)
+			}
+			return res, err, true
+		}
+	}
+}
+
+// classify turns a failed attempt's error into what the retry loop acts on:
+// the client leaving is final, our own timeouts are retryable, and anything
+// else keeps the provider's classification.
+func classify(clientCtx, attemptCtx context.Context, t *target, err error) error {
+	if clientCtx.Err() != nil {
+		return errClientGone
+	}
+	if cause := context.Cause(attemptCtx); errors.Is(cause, errFirstTokenTimeout) || errors.Is(cause, errAttemptTimeout) {
+		return &providers.Error{Provider: t.provider.Name(), Message: cause.Error(), Retryable: true}
+	}
+	if errors.Is(err, errFirstTokenTimeout) {
+		return &providers.Error{Provider: t.provider.Name(), Message: err.Error(), Retryable: true}
+	}
+	return err
+}
+
+func setRouteHeaders(w http.ResponseWriter, t *target, attempt int) {
+	h := w.Header()
+	h.Set("X-Gateway-Provider", t.provider.Name())
+	h.Set("X-Gateway-Model", t.name)
+	h.Set("X-Gateway-Attempts", strconv.Itoa(attempt))
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -113,9 +263,16 @@ func flush(f http.Flusher) {
 // with its status; anything else becomes a 502.
 func writeUpstreamError(w http.ResponseWriter, err error) {
 	var pe *providers.Error
-	if errors.As(err, &pe) && pe.Status >= 400 && pe.Status < 500 && !pe.Retryable {
+	if errors.As(err, &pe) && pe.Status >= 400 && pe.Status < 500 {
 		openai.WriteError(w, pe.Status, "upstream_error", pe.Error())
 		return
 	}
-	openai.WriteError(w, http.StatusBadGateway, "upstream_error", err.Error())
+	openai.WriteError(w, http.StatusBadGateway, "upstream_error", errString(err))
+}
+
+func errString(err error) string {
+	if err == nil {
+		return "unknown"
+	}
+	return err.Error()
 }

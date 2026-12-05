@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/danleong1/llm-gateway/internal/auth"
@@ -18,6 +19,7 @@ import (
 	"github.com/danleong1/llm-gateway/internal/providers/anthropic"
 	"github.com/danleong1/llm-gateway/internal/providers/openaicompat"
 	"github.com/danleong1/llm-gateway/internal/ratelimit"
+	"github.com/danleong1/llm-gateway/internal/router"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -29,7 +31,11 @@ type Gateway struct {
 	providers map[string]providers.Provider
 	limiter   *ratelimit.Limiter // nil when Redis is not configured
 	budgets   *budget.Monthly    // nil when Redis is not configured
+	retries   *router.RetryBudget
 	log       *slog.Logger
+
+	mu       sync.Mutex
+	breakers map[string]*router.Breaker // per "provider/model" target
 }
 
 // Options carries the gateway's external dependencies.
@@ -55,7 +61,14 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 			return nil, fmt.Errorf("provider %q: unsupported type %q", name, pc.Type)
 		}
 	}
-	g := &Gateway{cfg: cfg, auth: authn, providers: ps, log: opts.Logger}
+	g := &Gateway{
+		cfg:       cfg,
+		auth:      authn,
+		providers: ps,
+		retries:   router.NewRetryBudget(cfg.Retry.BudgetRatio, cfg.Retry.BudgetBurst),
+		log:       opts.Logger,
+		breakers:  map[string]*router.Breaker{},
+	}
 	if opts.Redis != nil {
 		g.limiter = ratelimit.New(opts.Redis)
 		g.budgets = budget.NewMonthly(opts.Redis)
@@ -93,6 +106,21 @@ type target struct {
 	name     string // "provider/model"
 	provider providers.Provider
 	model    string
+	breaker  *router.Breaker
+}
+
+// breaker returns the circuit breaker for a target, creating it on first use.
+func (g *Gateway) breaker(name string) *router.Breaker {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	b, ok := g.breakers[name]
+	if !ok {
+		b = router.NewBreaker(g.cfg.CircuitBreaker, func(s router.State) {
+			g.log.Warn("circuit breaker state changed", "target", name, "state", s.String())
+		})
+		g.breakers[name] = b
+	}
+	return b
 }
 
 // resolve maps the client's model to targets: a logical route ("smart") gives
@@ -109,7 +137,7 @@ func (g *Gateway) resolve(model string) ([]target, error) {
 		if !ok || !found || m == "" {
 			return nil, fmt.Errorf("unknown model %q", model)
 		}
-		out = append(out, target{name: n, provider: p, model: m})
+		out = append(out, target{name: n, provider: p, model: m, breaker: g.breaker(n)})
 	}
 	return out, nil
 }
