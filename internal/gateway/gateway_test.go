@@ -65,6 +65,18 @@ func (h *harness) post(body string) (*http.Response, string) {
 	return resp, string(b)
 }
 
+// metrics returns the /metrics exposition text.
+func (h *harness) metrics() string {
+	h.t.Helper()
+	resp, err := http.Get(h.srv.URL + "/metrics")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b)
+}
+
 // okUpstream is an OpenAI-compatible upstream that always succeeds.
 func okUpstream(text string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,12 +190,7 @@ teams: [{id: t, keys: [{id: k, hash: "{{hash}}"}]}]
 `, map[string]http.Handler{"a": okUpstream("hi")})
 	h.post(chatBody)
 
-	resp, err := http.Get(h.srv.URL + "/metrics")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	metrics := h.metrics()
 	for _, want := range []string{
 		`gateway_requests_total{model="m",status="200",team="t"} 1`,
 		`gateway_tokens_total{direction="output",target="a/x",team="t"} 2`,
@@ -191,7 +198,7 @@ teams: [{id: t, keys: [{id: k, hash: "{{hash}}"}]}]
 		`gateway_circuit_state{target="a/x"} 0`,
 		`gateway_cost_usd_total{target="a/x",team="t"} 0.007`,
 	} {
-		if !strings.Contains(string(b), want) {
+		if !strings.Contains(metrics, want) {
 			t.Errorf("metrics missing %s", want)
 		}
 	}

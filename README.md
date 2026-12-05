@@ -121,7 +121,7 @@ teams:
 
 **Estimate, then reconcile tokens.** Tokens-per-minute must be charged before the response exists. The gateway charges prompt plus `max_tokens` and refunds the difference once the provider reports real usage. An under-estimate puts the bucket into debt, which delays that team's next request.
 
-**Reserve-then-settle budgets.** This works like a card authorization hold. Concurrent requests can't overspend, because each one reserves its worst case: the estimated tokens at the most expensive target in its chain. Money is stored as `int64` micro-dollars, never floats.
+**Reserve-then-settle budgets.** This works like a card authorization hold. Concurrent requests can't overspend, because each one reserves its worst case: the estimated tokens at the most expensive target in its chain. Money is stored as `int64` micro-dollars, never floats. Every hold also expires: if a replica dies before settling, a sweeper on any replica releases the hold once it is older than the longest a request can run.
 
 **Streaming failover has a deadline: the first byte.** The gateway waits for an upstream's first chunk, bounded by `first_token`, before committing to that target. Until then it can fail over. After that, the response belongs to that target, and a failure can only be reported in-band as an SSE error event.
 
@@ -163,6 +163,6 @@ Contributing: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for setup and workflo
 - [ ] Load-test results (k6) and gateway overhead benchmarks
 - [ ] Postgres usage ledger and admin API for teams and keys
 - [x] Tool calling through the Anthropic adapter
-- [ ] Release budget holds orphaned by a crashed replica
+- [x] Release budget holds orphaned by a crashed replica
 - [ ] Weighted and latency-aware routing, hedged requests
 - [ ] Multiple gateway replicas behind a load balancer in compose

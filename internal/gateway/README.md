@@ -11,6 +11,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
 | `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
+| `holds.go` | `SweepHolds`, the periodic release of expired budget holds |
 
 ## Admission invariants
 
@@ -18,8 +19,9 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 2. **One `Limiter.Take` per request** with every bucket from `rateBuckets`. Buckets with a limit of 0 are omitted.
 3. **The hold is the worst case:** estimated tokens priced at the most expensive target in the chain (`estCostMicros`).
 4. **`settle` runs after every admitted request,** on a context detached from the client, and settles the hold even when nothing was served (cost 0).
-5. **Redis errors during admission go through `redisDown`.** `fail_open` lets the request through unmetered; `fail_closed` returns 503. Both count `gateway_redis_errors_total`. Errors during `settle` are logged and counted only.
-6. Without Redis configured, `admit` is a no-op and no holds exist.
+5. **Redis errors during admission go through `redisDown`.** `fail_open` lets the request through unmetered; `fail_closed` returns 503. Both count `gateway_redis_errors_total`. Errors during `settle` are logged and counted only; a hold that could not be settled is released by the sweeper once it expires.
+6. Without Redis configured, `admit` is a no-op, no holds exist and `SweepHolds` returns at once.
+7. **The hold ID is the request ID** (`admission.requestID`), so a hold in Redis can be matched to its access-log line.
 
 ## Forwarding invariants
 
@@ -47,6 +49,10 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestFailsOverOnRetryableError`, `TestDoesNotFailOverOnClientError`
 - `TestStreamFailsOverBeforeFirstToken`, `TestMidStreamFailureIsReportedInBand`
 - `TestCircuitOpensAndSkipsTarget`, `TestAllTargetsFail`
+
+`holds_test.go`:
+
+- `TestSweeperReleasesOrphanedHold`: a hold nobody settles is released after its TTL, counted in `gateway_budget_holds_swept_total`, and `SweepHolds` stops with its context.
 
 ## Known gaps
 

@@ -30,6 +30,7 @@ type Metrics struct {
 	RateLimited     *prometheus.CounterVec   // team
 	BudgetRejected  *prometheus.CounterVec   // team
 	BudgetUsed      *prometheus.GaugeVec     // team
+	HoldsSwept      *prometheus.CounterVec   // team
 	CircuitState    *prometheus.GaugeVec     // target
 	RedisErrors     *prometheus.CounterVec   // op
 	Inflight        prometheus.Gauge
@@ -53,6 +54,7 @@ func NewMetrics() *Metrics {
 		RateLimited:     f.counter("gateway_ratelimit_rejections_total", "Requests rejected by rate limits.", "team"),
 		BudgetRejected:  f.counter("gateway_budget_rejections_total", "Requests rejected by the monthly budget.", "team"),
 		BudgetUsed:      f.gauge("gateway_budget_used_ratio", "Share of the monthly budget spent or reserved, as of the last request.", "team"),
+		HoldsSwept:      f.counter("gateway_budget_holds_swept_total", "Expired budget holds released because their request never settled.", "team"),
 		CircuitState:    f.gauge("gateway_circuit_state", "Circuit breaker state: 0 closed, 1 open, 2 half-open.", "target"),
 		RedisErrors:     f.counter("gateway_redis_errors_total", "Redis failures, handled by the configured failure mode.", "op"),
 		Inflight:        f.plainGauge("gateway_inflight_requests", "Requests currently being served."),

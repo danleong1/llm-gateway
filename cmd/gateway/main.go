@@ -66,6 +66,17 @@ func run(configPath string, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	sweepCtx, stopSweeping := context.WithCancel(ctx)
+	sweeperDone := make(chan struct{})
+	go func() {
+		defer close(sweeperDone)
+		gw.SweepHolds(sweepCtx)
+	}()
+	defer func() {
+		stopSweeping()
+		<-sweeperDone // before the Redis client closes
+	}()
+
 	errc := make(chan error, 1)
 	go func() {
 		log.Info("gateway listening", "addr", cfg.Listen)

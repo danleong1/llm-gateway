@@ -20,6 +20,7 @@ type Config struct {
 	Timeouts  Timeouts                  `yaml:"timeouts"`
 	Teams     []Team                    `yaml:"teams"`
 	Redis     Redis                     `yaml:"redis"`
+	Budget    Budget                    `yaml:"budget"`
 	Pricing   pricing.Table             `yaml:"pricing"` // keyed by "provider/model"
 
 	Retry          Retry          `yaml:"retry"`
@@ -47,6 +48,12 @@ type Redis struct {
 	// FailureMode decides what happens when Redis is unreachable:
 	// "fail_open" lets requests through unmetered, "fail_closed" rejects them.
 	FailureMode string `yaml:"failure_mode"`
+}
+
+// Budget controls how holds orphaned by a crashed replica are released.
+type Budget struct {
+	HoldTTL       time.Duration `yaml:"hold_ttl"`       // unsettled holds are released after this; must exceed MaxRequestDuration
+	SweepInterval time.Duration `yaml:"sweep_interval"` // how often each replica releases expired holds
 }
 
 // Team owns API keys. Its limits are shared by all of its keys.
@@ -155,6 +162,15 @@ func (c *Config) applyDefaults() {
 	if c.Timeouts.Total == 0 {
 		c.Timeouts.Total = 120 * time.Second
 	}
+	setDefault(&c.Budget.HoldTTL, c.MaxRequestDuration()+time.Minute)
+	setDefault(&c.Budget.SweepInterval, 30*time.Second)
+}
+
+// MaxRequestDuration is the longest a request can spend forwarding: every
+// attempt runs to timeouts.total, with the longest backoff between them.
+func (c *Config) MaxRequestDuration() time.Duration {
+	attempts := time.Duration(c.Retry.MaxAttempts)
+	return attempts*c.Timeouts.Total + (attempts-1)*c.Retry.BackoffMax
 }
 
 func setDefault[T comparable](v *T, def T) {
@@ -175,6 +191,12 @@ func (c *Config) validate() error {
 	}
 	if c.Redis.FailureMode != "fail_open" && c.Redis.FailureMode != "fail_closed" {
 		return fmt.Errorf("redis.failure_mode must be fail_open or fail_closed")
+	}
+	if c.Budget.HoldTTL <= c.MaxRequestDuration() {
+		return fmt.Errorf("budget.hold_ttl %s must exceed the longest a request can run (%s)", c.Budget.HoldTTL, c.MaxRequestDuration())
+	}
+	if c.Budget.SweepInterval < 0 {
+		return fmt.Errorf("budget.sweep_interval must be positive")
 	}
 	seen := map[string]bool{}
 	for _, t := range c.Teams {

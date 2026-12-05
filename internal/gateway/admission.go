@@ -18,6 +18,7 @@ import (
 // admission is what was reserved for a request before it was forwarded, so it
 // can be reconciled with real usage afterwards.
 type admission struct {
+	requestID string // also the budget hold's ID
 	principal *auth.Principal
 	targets   []target
 	estPrompt int
@@ -79,7 +80,7 @@ func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, a *admission
 
 func (g *Gateway) holdBudget(ctx context.Context, w http.ResponseWriter, a *admission) bool {
 	team := a.principal.Team
-	hold, st, err := g.budgets.Reserve(ctx, team.ID, team.BudgetMicros(), g.estCostMicros(a))
+	hold, st, err := g.budgets.Reserve(ctx, team.ID, a.requestID, team.BudgetMicros(), g.estCostMicros(a))
 	switch {
 	case errors.Is(err, budget.ErrExceeded):
 		g.m.BudgetRejected.WithLabelValues(team.ID).Inc()

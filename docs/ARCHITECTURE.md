@@ -32,7 +32,7 @@ How a chat request moves through the gateway, which package does what, and which
 
 | Package | Responsibility |
 |---|---|
-| `cmd/gateway` | Loads config, starts tracing, connects Redis, serves, drains on SIGTERM (30s). Flag: `-config`. |
+| `cmd/gateway` | Loads config, starts tracing, connects Redis, runs the budget hold sweeper, serves, drains on SIGTERM (30s). Flag: `-config`. |
 | `cmd/mock-provider` | OpenAI-compatible fake with runtime faults at `/admin/faults`. Flag: `-addr` (default `:9000`). |
 | `cmd/gwctl` | `genkey` and `hash <key>`. |
 | `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |
@@ -66,6 +66,8 @@ One rule, one function. Extend the owner; do not write a second version.
 | Worst-case cost to hold | `Gateway.estCostMicros` |
 | Does the hold fit the budget? | `budget.Monthly.Reserve` |
 | Release the hold and record spend | `budget.Monthly.Settle`, called only from `settle` |
+| Release holds whose request never settled | `budget.Monthly.Sweep`, called only from `Gateway.SweepHolds` |
+| How long a hold lives (default and floor) | `config.Config.MaxRequestDuration` |
 | Tokens and micro-dollars to charge | `result.tokens`, `pricing.Table.Micros` |
 | What happens when Redis is down during admission | `redisDown` |
 | Which target each attempt goes to | `attemptPlan` |
@@ -86,6 +88,8 @@ One rule, one function. Extend the owner; do not write a second version.
 | Key | Written by | Notes |
 |---|---|---|
 | `rl:{<team>}:team:rpm`, `:team:tpm`, `:key:<key-id>:rpm`, `:key:<key-id>:tpm` | `take.lua`, `adjust.lua` | Hash `{tokens, ts}`. Only buckets with a limit above 0 exist. |
-| `budget:{<team>}:<YYYY-MM>` | `reserveSrc`, `settleSrc` in `budget.go` | Hash `{spent, reserved}` in micro-dollars. Month is UTC from the gateway clock. |
+| `budget:{<team>}:<YYYY-MM>` | `reserveSrc`, `settleSrc`, `sweepSrc` in `budget.go` | Hash `{spent, reserved}` in micro-dollars. Month is UTC from the gateway clock. |
+| `budget:{<team>}:<YYYY-MM>:holds` | same | Sorted set of unsettled holds: member = request ID, score = expiry in ms (Redis `TIME` + `budget.hold_ttl`). |
+| `budget:{<team>}:<YYYY-MM>:hold_amounts` | same | Hash request ID → held micro-dollars, the amount `settleSrc` or `sweepSrc` releases. |
 
 The `{<team>}` hash tag keeps every key a script touches on one Redis Cluster slot.

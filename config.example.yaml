@@ -21,6 +21,13 @@ redis:
   addr: localhost:6380 # the compose stack maps Redis to 6380 to avoid clashing with other local Redis
   failure_mode: fail_open # or fail_closed
 
+# Budget holds a replica never settled (it crashed) are released by a sweeper.
+budget:
+  sweep_interval: 30s
+  # hold_ttl defaults to the longest a request can run (timeouts.total ×
+  # retry.max_attempts, plus backoff_max between attempts) plus 1m: 7m4s here.
+  # A value not above that worst case is rejected.
+
 # Logical model names clients can request, each an ordered fallback chain.
 routes:
   local:

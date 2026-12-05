@@ -86,7 +86,7 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 	}
 	if opts.Redis != nil {
 		g.limiter = ratelimit.New(opts.Redis)
-		g.budgets = budget.NewMonthly(opts.Redis)
+		g.budgets = budget.NewMonthly(opts.Redis, cfg.Budget.HoldTTL)
 	}
 	// Create breakers for configured targets up front so their state shows in
 	// metrics before the first request.
