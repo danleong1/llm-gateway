@@ -1,0 +1,91 @@
+# Architecture
+
+How a chat request moves through the gateway, which package does what, and which single function owns each decision. `README.md` explains why each mechanism is designed the way it is; this doc says where it lives.
+
+## Request flow
+
+`Gateway.Handler` (`internal/gateway/gateway.go`) mounts:
+
+| Route | Handler |
+|---|---|
+| `POST /v1/chat/completions` | `serveChat` |
+| `GET /v1/models` | `serveModels` (lists configured route names) |
+| `GET /metrics` | `Metrics.Handler` (OpenMetrics, with exemplars) |
+| `GET /healthz` | always 200 |
+| `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`) |
+
+`serveChat` (`internal/gateway/chat.go`) runs these steps in order. Any step that rejects writes an OpenAI-shaped error with `openai.WriteError` and returns.
+
+1. **Trace and observe.** Extract `traceparent`, start the `chat.completions` span, wrap the writer in `statusRecorder`, and `defer observe(...)`. `observe` records request metrics, span attributes and one access-log line on every exit path.
+2. **Authenticate.** `auth.Authenticator.Authenticate` hashes the bearer key with `auth.HashKey` and looks up the `Principal` (team and key). 401 on failure.
+3. **Parse.** Read at most `maxBodyBytes` and call `openai.ParseRequest`. 400 on failure.
+4. **Allow.** `Principal.Allows` checks the key's model allowlist. 403 on failure.
+5. **Resolve.** `Gateway.resolve` maps a route name to its target chain, or a `provider/model` string to one target. Each `target` carries its `router.Breaker`. 404 on failure.
+6. **Admit.** `admit` (`internal/gateway/admission.go`), skipped when Redis is not configured:
+   - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`. 429 on rejection.
+   - `holdBudget` reserves `estCostMicros` with `budget.Monthly.Reserve`. 402 on rejection, and `admit` refunds the TPM charge.
+   - Redis errors in either step go to `redisDown`, which applies `redis.failure_mode`.
+7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`. Per attempt: spend a retry with `RetryBudget.TryRetry` (after the first), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then call `tryComplete` or `tryStream`. A committed attempt returns; otherwise `classify` decides whether to try again.
+8. **Settle.** `settle` runs with a context detached from the client (`context.WithoutCancel`, 2s timeout). It takes usage from `result.tokens`, prices it with `pricing.Table.Micros`, refunds or charges the TPM difference with `refundTokens`, and calls `Monthly.Settle` on the hold.
+
+## Package map
+
+| Package | Responsibility |
+|---|---|
+| `cmd/gateway` | Loads config, starts tracing, connects Redis, serves, drains on SIGTERM (30s). Flag: `-config`. |
+| `cmd/mock-provider` | OpenAI-compatible fake with runtime faults at `/admin/faults`. Flag: `-addr` (default `:9000`). |
+| `cmd/gwctl` | `genkey` and `hash <key>`. |
+| `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |
+| `internal/ratelimit` | Token buckets in Redis via `take.lua` and `adjust.lua`. [README](../internal/ratelimit/README.md) |
+| `internal/budget` | Monthly reserve-then-settle budgets in Redis. [README](../internal/budget/README.md) |
+| `internal/router` | `Breaker`, `RetryBudget`, `Backoff`. [README](../internal/router/README.md) |
+| `internal/providers` | `Provider` and `Stream` interfaces, `*providers.Error` classification, `SSEReader`. |
+| `internal/providers/openaicompat` | Pass-through adapter for OpenAI, Ollama and the mock. |
+| `internal/providers/anthropic` | Translates OpenAI chat to the Messages API and back, including streams. |
+| `internal/auth` | Key hashing, lookup, model allowlist. |
+| `internal/config` | YAML loading, defaults, validation (`config.Parse`). |
+| `internal/openai` | Client-facing wire types, `ParseRequest`, token estimates, `WriteError`. |
+| `internal/pricing` | USD-per-1M-token table to micro-dollars. |
+| `internal/telemetry` | Prometheus metrics, `ObserveWithTrace` exemplars, OTLP tracing setup. |
+
+## Who owns each decision
+
+One rule, one function. Extend the owner; do not write a second version.
+
+| Decision | Owner |
+|---|---|
+| Is this bearer key valid, and whose is it? | `auth.Authenticator.Authenticate` |
+| How a key is hashed | `auth.HashKey` |
+| May this key use this model? | `auth.Principal.Allows` |
+| Which targets does a model name map to? | `Gateway.resolve` |
+| Prompt token estimate | `openai.Request.EstimatePromptTokens` |
+| Output token cap | `openai.Request.MaxOutputTokens`, falling back to `defaults.max_tokens` in `serveChat` |
+| Which buckets a request draws from, and their keys | `rateBuckets` |
+| All-or-none bucket charge | `ratelimit.Limiter.Take` (`take.lua`) |
+| TPM reconciliation | `refundTokens` → `ratelimit.Limiter.Adjust` (`adjust.lua`) |
+| Worst-case cost to hold | `Gateway.estCostMicros` |
+| Does the hold fit the budget? | `budget.Monthly.Reserve` |
+| Release the hold and record spend | `budget.Monthly.Settle`, called only from `settle` |
+| Tokens and micro-dollars to charge | `result.tokens`, `pricing.Table.Micros` |
+| What happens when Redis is down during admission | `redisDown` |
+| Which target each attempt goes to | `attemptPlan` |
+| May we retry at all? | `router.RetryBudget.TryRetry` |
+| How long to wait before retrying the same target | `router.Backoff` |
+| May this target take traffic now? | `router.Breaker.Allow` |
+| Did the target fail? | `router.Breaker.Record` |
+| Is an error retryable? | `classify`, on top of `providers.IsRetryable` and `providers.RetryableStatus` |
+| When a stream commits to a target | `tryStream` (first chunk received before `timeouts.first_token`) |
+| Client-facing error body | `openai.WriteError`; in-band after commit: `writeStreamError` |
+| Upstream 4xx pass-through | `writeUpstreamError` |
+| Metrics, span attributes, access log for a request | `observe` |
+| Attempt metrics and span | `startAttempt` |
+| Is the gateway ready? | `serveReady` |
+
+## Redis keys
+
+| Key | Written by | Notes |
+|---|---|---|
+| `rl:{<team>}:team:rpm`, `:team:tpm`, `:key:<key-id>:rpm`, `:key:<key-id>:tpm` | `take.lua`, `adjust.lua` | Hash `{tokens, ts}`. Only buckets with a limit above 0 exist. |
+| `budget:{<team>}:<YYYY-MM>` | `reserveSrc`, `settleSrc` in `budget.go` | Hash `{spent, reserved}` in micro-dollars. Month is UTC from the gateway clock. |
+
+The `{<team>}` hash tag keeps every key a script touches on one Redis Cluster slot.
