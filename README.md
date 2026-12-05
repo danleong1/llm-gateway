@@ -131,7 +131,7 @@ teams:
 
 **Fail-open by default.** If Redis is down, requests are served unmetered and the gap is counted in `gateway_redis_errors_total`. Set `failure_mode: fail_closed` if overspending is worse than downtime.
 
-**Low-cardinality metrics.** Labels are only teams, targets and status codes, which are all bounded by config. Exemplars on the latency histograms link a slow bucket in Grafana straight to its trace in Jaeger.
+**Low-cardinality metrics.** Labels are only teams, targets and status codes, which are all bounded by config. A client can name a concrete `provider/model` only if a route targets it or the provider lists it under `models`; anything else is a 404, so callers cannot mint new label values or breakers. Exemplars on the latency histograms link a slow bucket in Grafana straight to its trace in Jaeger.
 
 ## Observability
 

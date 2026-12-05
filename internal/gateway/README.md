@@ -6,7 +6,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 | File | Holds |
 |---|---|
-| `gateway.go` | `New`, `Handler`, `serveReady`, `serveModels`, `resolve`, per-target breakers |
+| `gateway.go` | `New` (builds every allowed target and its breaker), `Handler`, `serveReady`, `serveModels`, `resolve`, `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
 | `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers |
@@ -37,6 +37,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 ## Observability invariants
 
 - Metric labels come from config or fixed sets: team, route or target name, status, outcome, direction. `rl.model` is set only after `resolve` succeeds.
+- **`resolve` accepts only routes and `config.Targets`** (every route's targets plus each provider's `models`). Any other `provider/model` is 404 `model_not_found`, so a caller cannot mint new target or model labels or breakers. `New` builds every target and its breaker up front; `/v1/models` lists the same set.
 - The access log records IDs, tokens and cost. Never prompt or completion text, never the bearer key.
 
 ## Tests
@@ -52,11 +53,15 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestStreamFailsOverBeforeFirstToken`, `TestMidStreamFailureIsReportedInBand`
 - `TestCircuitOpensAndSkipsTarget`, `TestAllTargetsFail`
 
+`models_test.go`:
+
+- `TestUnlistedConcreteModelIsNotFound`: route targets and provider `models` resolve; anything else is 404, never reaches an upstream and never becomes a label.
+- `TestModelsListsRoutesAndAllowedTargets`
+
 `holds_test.go`:
 
 - `TestSweeperReleasesOrphanedHold`: a hold nobody settles is released after its TTL, counted in `gateway_budget_holds_swept_total`, and `SweepHolds` stops with its context.
 
 ## Known gaps
 
-- `resolve` accepts any `provider/model` string whose provider is configured, so a key without a `models` allowlist can create new `model` and `target` label values and new breakers.
 - No test covers the `fail_open` and `fail_closed` paths in `redisDown`.

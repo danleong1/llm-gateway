@@ -9,7 +9,7 @@ How a chat request moves through the gateway, which package does what, and which
 | Route | Handler |
 |---|---|
 | `POST /v1/chat/completions` | `serveChat` |
-| `GET /v1/models` | `serveModels` (lists configured route names) |
+| `GET /v1/models` | `serveModels` (lists route names and the allowed `provider/model` targets) |
 | `GET /metrics` | `Metrics.Handler` (OpenMetrics, with exemplars) |
 | `GET /healthz` | always 200 |
 | `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`) |
@@ -20,7 +20,7 @@ How a chat request moves through the gateway, which package does what, and which
 2. **Authenticate.** `auth.Authenticator.Authenticate` hashes the bearer key with `auth.HashKey` and looks up the `Principal` (team and key). 401 on failure.
 3. **Parse.** Read at most `maxBodyBytes` and call `openai.ParseRequest`. 400 on failure.
 4. **Allow.** `Principal.Allows` checks the key's model allowlist. 403 on failure.
-5. **Resolve.** `Gateway.resolve` maps a route name to its target chain, or a `provider/model` string to one target. Each `target` carries its `router.Breaker`. 404 on failure.
+5. **Resolve.** `Gateway.resolve` maps a route name to its target chain, or a `provider/model` string to one target if `config.Targets` allows it (a route target or a provider `models` entry). Each `target` carries its `router.Breaker`. 404 on failure.
 6. **Admit.** `admit` (`internal/gateway/admission.go`), skipped when Redis is not configured:
    - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`, and `setRateLimitHeaders` reports what is left. 429 on rejection.
    - `holdBudget` reserves `estCostMicros` with `budget.Monthly.Reserve`. 402 on rejection, and `admit` refunds the TPM charge.
@@ -58,6 +58,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | How a key is hashed | `auth.HashKey` |
 | May this key use this model? | `auth.Principal.Allows` |
 | Which targets does a model name map to? | `Gateway.resolve` |
+| Which concrete `provider/model` targets exist at all | `config.Config.Targets` |
 | Prompt token estimate | `openai.Request.EstimatePromptTokens` |
 | Output token cap | `openai.Request.MaxOutputTokens`, falling back to `defaults.max_tokens` in `serveChat` |
 | Which buckets a request draws from, and their keys | `rateBuckets` |

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -85,6 +86,9 @@ type ProviderConfig struct {
 	Type      string `yaml:"type"`
 	BaseURL   string `yaml:"base_url"`
 	APIKeyEnv string `yaml:"api_key_env"`
+	// Models are callable directly as "provider/model", in addition to the
+	// targets of every route. Any other model is rejected.
+	Models []string `yaml:"models"`
 }
 
 // APIKey reads the provider's key from the environment variable named in config.
@@ -188,6 +192,9 @@ func (c *Config) validate() error {
 		if p.BaseURL == "" {
 			return fmt.Errorf("provider %q: base_url is required", name)
 		}
+		if slices.Contains(p.Models, "") {
+			return fmt.Errorf("provider %q: empty model name", name)
+		}
 	}
 	if c.Redis.FailureMode != "fail_open" && c.Redis.FailureMode != "fail_closed" {
 		return fmt.Errorf("redis.failure_mode must be fail_open or fail_closed")
@@ -238,6 +245,23 @@ func (c *Config) checkTarget(t string) error {
 		return fmt.Errorf("target %q: unknown provider %q", t, prov)
 	}
 	return nil
+}
+
+// Targets lists, sorted and without duplicates, every "provider/model" a
+// request may reach: the targets of every route plus each provider's models.
+// It bounds the target and model metric labels and the set of breakers.
+func (c *Config) Targets() []string {
+	var targets []string
+	for _, r := range c.Routes {
+		targets = append(targets, r.Targets...)
+	}
+	for name, p := range c.Providers {
+		for _, m := range p.Models {
+			targets = append(targets, name+"/"+m)
+		}
+	}
+	slices.Sort(targets)
+	return slices.Compact(targets)
 }
 
 // SplitTarget splits "provider/model" at the first slash.
