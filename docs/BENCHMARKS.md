@@ -103,6 +103,36 @@ Ablation: the same tests against a gateway run on the host (`:8082`) with the br
 - **The breaker is slow to open when the failure starts mid-window** (`failover-down-after-partial`, the one failing run). That run started right after a 30%-error run, so the breaker's 30 s window already held ~2,000 outcomes at ~30% failures. Mock A went fully down at 22:30:15.7 and the breaker opened at 22:30:18.67: 2.9 s and ~580 requests later (585 attempts on mock A). With the retry budget limiting retries to 20%, 465 of those requests got 502 (59, 160, 160 and 107 per second in the gateway access log), and none after it opened. See "Issues found".
 - Failover added no visible latency: p99 stayed at 3.03–3.18 ms in every in-Docker run.
 
+### 2b. Failover after the breaker and retry-budget changes (v2)
+
+`./loadtest/run.sh host`, 2026-12-05T23:06:14Z → 23:10:59Z. Issues 1 and 2 below were fixed in commits `c81cf01` (sliding-window breaker with a consecutive-failures trip) and `3357cb5` (the first move to a different target is not charged to the retry budget). The compose images still run the old code, so these runs use a build of commit `053d4e2` on the host (`:8082`) against the compose stack's mocks and Redis, with the breaker and retry settings of `deploy/gateway.yaml` plus the new `consecutive_failures: 20` default (`loadtest/host/shipped.yaml`). Host latencies are not comparable with the in-Docker rows (the ablation runs above show the same ~0.5 ms difference at p50).
+
+Before (compose gateway, tumbling window) and after (host build, sliding window), same load and faults:
+
+| Case | Run (UTC) | Client success | 502s | Upstream load factor | Mock A attempts | Breaker opened | Thresholds |
+|---|---|---:|---:|---:|---:|---|---|
+| 30% errors, before | `failover-partial` 22:29:35–22:30:15 | 90.28% | 778 | 1.201 | 8001 | never | pass |
+| 30% errors, after | `failover-partial-v2` 23:06:14–23:06:54 | 100.00% | 0 | 1.298 | 8001 | never | pass |
+| down after 30% run, before | `failover-down-after-partial` 22:30:15–22:30:55 | 94.19% | 465 | 1.015 | 585 | after 2.9 s | **fail** |
+| down after 30% run, after | `failover-down-after-partial-v2` 23:06:54–23:07:34 | 100.00% | 0 | 1.003 | 22 | after 0.1 s | pass |
+| down, fresh window, before | `failover-down-fresh-window` 22:36:08–22:36:49 | 99.96% | 3 | 1.000 | 7 | first requests | pass |
+| down, fresh window, after | `failover-down-fresh-window-v2` 23:08:11–23:08:51 | 100.00% | 0 | 1.001 | 7 | after 20 ms | pass |
+
+- **A mid-window outage is now caught in 20 requests.** In `down-after-partial-v2` the breaker opened 0.1 s after mock A went down (23:06:54.70Z), on the 20th consecutive failure, although the window still held ~40 s of 30%-error history. Mock A then saw only half-open probes (22 attempts in all, against 585 before). Every failure in that gap failed over to mock-b for free, so no request got a 502.
+- **No false trip at a steady 30% error rate.** The breaker stayed closed through 8,001 requests at 30% errors (no state change in the host gateway's log).
+- **Failover costs more upstream load, by design.** Each primary failure now gets one try on mock-b, so the load factor is 1.30× at 30% errors (the 1.31× of the no-budget ablation) instead of 1.20×, in exchange for 0 instead of ~780 failed requests. Same-target retries and third attempts are still charged, so with every target failing the cap stays near 1 + `budget_ratio` (unit test `TestRetryBudgetChargesAttemptsBeyondTheSecond`).
+
+**Routing strategies and hedging with a slow primary** (`VARIANT=slow`: mock A answers every request after 200 ms without errors; mock-b is instant):
+
+| Run (UTC) | Route config | Served by A / B | Upstream load factor | Hedges | p50 / p95 / p99 (ms) | Thresholds |
+|---|---|---|---:|---:|---|---|
+| `failover-slow-priority-v2` 23:08:51–23:09:39 | `priority` (default) | 7998 / 0 | 1.000 | 0 | 202.58 / 205.77 / 214.41 | fail (2 dropped iterations) |
+| `failover-slow-least-latency-v2` 23:09:39–23:10:19 | `strategy: least_latency` | 2 / 7999 | 1.000 | 0 | 2.37 / 3.05 / 3.89 | pass |
+| `failover-slow-hedge-v2` 23:10:19–23:10:59 | `hedge_after: 50ms` | 6394 / 1607 | 1.201 | 1607 | 202.75 / 205.00 / 205.96 | pass |
+
+- **`least_latency` routes around a slow target.** After its first request measured mock A at ~200 ms, mock-b served everything; mock A got one more request when its average went stale after 30 s (max latency 207.52 ms). The priority baseline's only failed threshold was 2 iterations k6 dropped while it started VUs for the 200 ms responses.
+- **Hedging is capped by the retry budget.** 1,607 requests (20.1%, the `budget_ratio`) hedged to mock-b after 50 ms and every hedge won; the other 80% had no retry token and waited for mock A, so p50–p99 did not move. Hedging suits occasional stragglers, where the hedged fraction covers the slow tail; a target that is slow on every request is a job for `least_latency`. The losing attempt is cancelled and only the winner is billed, but the upstream may still have done (and charged for) the cancelled work.
+
 ## 3. Distributed rate limits and budgets across replicas
 
 `loadtest/ratelimit.js`, three runs, Redis state reset before each (`ratelimit-1` 22:33:39–22:33:40, `ratelimit-2` 22:33:40–22:33:40, `ratelimit-3` 22:33:40–22:33:41; all thresholds passed). Each run fires two concurrent bursts, one request per VU, odd VUs to gateway 8080 and even VUs to gateway 8081, both sharing one Redis.
@@ -123,10 +153,10 @@ Ablation: the same tests against a gateway run on the host (`:8082`) with the br
 
 ## Issues found
 
-Reported, not fixed (no Go code was changed for these benchmarks).
+Found with the 2026-12-05 compose images. Issues 1 and 2 are fixed and re-measured in [section 2b](#2b-failover-after-the-breaker-and-retry-budget-changes-v2); issue 3 remains.
 
-1. **Breaker detection depends on where in its window a failure starts.** `Breaker.Record` (`internal/router/breaker.go`) counts outcomes in a tumbling 30 s window and trips on the cumulative failure share. A target that hard-fails late in a busy window needs enough failures to pull the whole window's share to 50%: 2.9 s and ~580 requests at 200 req/s here, during which the 20% retry budget turns ~80% of requests into 502s (`failover-down-after-partial`). The opposite also happens: right after a window resets (or the breaker closes), `min_requests: 5` judges the target on a handful of outcomes. In two short trial runs before the recorded ones (gateway 1 log, 22:09:01Z and 22:10:13Z–22:10:43Z), a 30% error rate opened the breaker within the first few requests, and a failed half-open probe kept it open; a quick simulation of the trip rule gives ~32% odds per window of tripping at 30% errors. A sliding window or a decaying failure rate, plus a larger `min_requests`, would make detection independent of window position.
-2. **The retry budget treats failover to a different target as a retry.** With a healthy fallback, the budget made 10% of requests fail at 30% primary errors and 80% fail with the primary down when the breaker was not open (ablation). The breaker hides this once it opens, but not in the gap described in issue 1. Exempting the first move to a different target, or budgeting only same-target retries, would keep the amplification cap without failing requests the fallback could serve.
+1. **Fixed in `c81cf01`: breaker detection depended on where in its window a failure started.** `Breaker.Record` (`internal/router/breaker.go`) counts outcomes in a tumbling 30 s window and trips on the cumulative failure share. A target that hard-fails late in a busy window needs enough failures to pull the whole window's share to 50%: 2.9 s and ~580 requests at 200 req/s here, during which the 20% retry budget turns ~80% of requests into 502s (`failover-down-after-partial`). The opposite also happens: right after a window resets (or the breaker closes), `min_requests: 5` judges the target on a handful of outcomes. In two short trial runs before the recorded ones (gateway 1 log, 22:09:01Z and 22:10:13Z–22:10:43Z), a 30% error rate opened the breaker within the first few requests, and a failed half-open probe kept it open; a quick simulation of the trip rule gives ~32% odds per window of tripping at 30% errors. A sliding window or a decaying failure rate, plus a larger `min_requests`, would make detection independent of window position. The fix is a sliding window of 10 buckets plus a trip on 20 consecutive failures; `min_requests: 5` is unchanged, so the small-sample risk right after the breaker closes remains.
+2. **Fixed in `3357cb5`: the retry budget treated failover to a different target as a retry.** With a healthy fallback, the budget made 10% of requests fail at 30% primary errors and 80% fail with the primary down when the breaker was not open (ablation). The breaker hides this once it opens, but not in the gap described in issue 1. Exempting the first move to a different target, or budgeting only same-target retries, would keep the amplification cap without failing requests the fallback could serve.
 3. **The retry budget only refills with traffic.** After the 30% runs drained it, it stayed empty through 35 s of idle time, so the first failures of the next run had no retry tokens (the 3 failed requests in `failover-down-fresh-window`). Minor.
 
 No errors, leaks or saturation were seen below 4,000 req/s: none of the 226,670 gateway-1 log lines Docker kept for the overhead window (22:13–22:29Z) was a warning or error, `gateway_redis_errors_total` stayed at zero on both replicas, every budget hold was settled (`reserved` 0 for every team after ~1.2 million requests), and after the runs gateway 1 was back to 21 goroutines and a 21 MB heap with 0 in-flight requests.
@@ -138,7 +168,7 @@ No errors, leaks or saturation were seen below 4,000 req/s: none of the 226,670 
 - The mock answers instantly with a fixed 20-token response. Real providers take hundreds of milliseconds to seconds, which hides overhead of this size; these numbers isolate the gateway's own cost and are not end-to-end LLM latency.
 - Overhead is a difference of percentiles from two separate stages, not a per-request measurement.
 - Every request is traced and exported to Jaeger, and access-logged; that cost is included.
-- Breakers and the retry budget are per replica and in memory; failover runs used only gateway 1.
+- Breakers and the retry budget are per replica and in memory (sharing breaker trips over Redis, `circuit_breaker.shared`, was off); failover runs used only gateway 1.
 - Numbers are relative: use them to compare the gateway with and without a hop, or one configuration with another, not as a throughput promise.
 
 ## Candidate resume bullets
@@ -146,3 +176,4 @@ No errors, leaks or saturation were seen below 4,000 req/s: none of the 226,670 
 - Load-tested a Go LLM gateway with k6: at 100–3,000 req/s against a zero-latency mock upstream, the full request path (auth, two Redis Lua admission calls, budget settlement, tracing) added at most 1.0 ms at p50 and 7.6 ms at p99 over calling the upstream directly, across 396,006 gateway requests with zero errors.
 - Verified distributed rate limiting across two gateway replicas sharing Redis: 200 concurrent requests against a 25 RPM limit admitted exactly 25 in 3 of 3 runs, and a $0.01 monthly budget under 200 concurrent requests never overspent ($0.009696 admitted, every hold settled).
 - Measured failover with fault injection: the retry budget held upstream amplification at 1.20× under a 30% primary error rate (1.31× without it; 2.00× with the primary down and no breaker or budget), the circuit breaker kept 99.96% success with the primary fully down, and the tests exposed a breaker-window flaw that let a mid-window outage cause 465 failed requests over 2.9 s.
+- Fixed the flaws the load tests found: a sliding-window circuit breaker with a consecutive-failures trip cut detection of a mid-window outage from 2.9 s to 0.1 s (20 requests), and exempting the first failover from the retry budget took a 30% primary error rate from 90.3% to 100% client success, at 1.30× upstream load.

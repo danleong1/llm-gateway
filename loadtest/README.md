@@ -31,7 +31,7 @@ Dev keys and teams (in `deploy/gateway.yaml`, stored as sha256 hashes):
 
 ```bash
 ./loadtest/run.sh                    # overhead, failover, ratelimit (about 15 minutes)
-./loadtest/run.sh overhead           # or one or more of: overhead failover ablation ratelimit
+./loadtest/run.sh overhead           # or one or more of: overhead failover ablation host ratelimit
 ```
 
 `run.sh` writes to `loadtest/results/` (override with `RESULTS_DIR`): a text report `<test>.txt` from each script, k6's `--summary-export` JSON `<test>.k6-summary.json`, and `runs.log` with the UTC start and end of every run and its exit code. A threshold failure makes k6 exit non-zero; `run.sh` carries on with the other tests and exits 1 at the end.
@@ -58,13 +58,14 @@ Thresholds per stage: error rate < 1%, checks > 99% (status 200, complete body, 
 ```bash
 VARIANT=partial k6 run loadtest/failover.js    # mock A: 30% of requests -> 503
 VARIANT=down    k6 run loadtest/failover.js    # mock A: every request -> 503
+VARIANT=slow    k6 run loadtest/failover.js    # mock A: no errors, answers after SLOW_MS (200)
 ```
 
-200 req/s (`RATE`) for 40s (`DURATION`) through gateway 1's `bench` route while mock A fails. Setup first sends healthy requests until mock A's circuit is closed, so runs can follow each other. `run.sh` also waits 35s before `down`, so it starts in a fresh breaker window: right after `partial`, the breaker takes seconds to notice a hard-down primary (see Issues found in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md)).
+200 req/s (`RATE`) for 40s (`DURATION`) through gateway 1's `bench` route while mock A fails or is slow. Setup first sends healthy requests until mock A's circuit is closed, so runs can follow each other. `run.sh failover` also waits 35s before `down`, so it starts in a fresh breaker window: with the tumbling breaker window the 2026-12-05 compose images were built with, the breaker took seconds to notice a hard-down primary right after `partial` (see Issues found in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md)).
 
-Reports client success rate, who served (mock A or mock-b), 502/503 counts, attempts per request from `X-Gateway-Attempts`, upstream attempts per target from the gateway's own `gateway_upstream_attempts_total`, the **upstream load factor** (upstream attempts / client requests) and latency.
+Reports client success rate, who served (mock A or mock-b), 502/503 counts, attempts per request from `X-Gateway-Attempts`, upstream attempts per target from the gateway's own `gateway_upstream_attempts_total`, the **upstream load factor** (upstream attempts / client requests), hedges started (`gateway_hedges_total`) and latency.
 
-Thresholds: `partial` success ≥ 85% and ≤ 1.25 attempts per request; `down` success ≥ 99% and ≤ 1.05 attempts per request; no status other than 200/502/503; p99 < 100 ms. Override with `MIN_SUCCESS`, `MIN_ATTEMPTS`, `MAX_ATTEMPTS`.
+Thresholds: `partial` success ≥ 85% and ≤ 1.25 attempts per request; `down` success ≥ 99% and ≤ 1.05 attempts per request; `slow` success ≥ 99% and ≤ 1.25 attempts per request; no status other than 200/502/503; p99 < 100 ms (`P99_MS`). Override with `MIN_SUCCESS`, `MIN_ATTEMPTS`, `MAX_ATTEMPTS`, `P99_MS`.
 
 #### Ablation: breaker and retry budget switched off
 
@@ -76,6 +77,20 @@ The circuit breaker usually opens before the retry budget matters. To measure ea
 
 - `no-breaker.yaml`: breaker can never trip; the retry budget is as shipped (20% of traffic, burst 10).
 - `no-breaker-no-retry-budget.yaml`: breaker and retry budget both effectively off.
+
+#### Host build: re-measuring the working tree
+
+```bash
+./loadtest/run.sh host
+```
+
+The compose images only change when rebuilt. `run.sh host` builds the working tree, runs it on the host on `:8082` against the compose stack's mocks and Redis (the compose gateways on 8080/8081 are left alone), and writes results with a `-v2` suffix:
+
+- `loadtest/host/shipped.yaml` (the breaker and retry settings of `deploy/gateway.yaml`): `partial` (success ≥ 99%, ≤ 1.35 attempts per request, since the first failover is free), `down` straight after it (`down-after-partial-v2`), `down` again after 35s (`down-fresh-window-v2`), and `slow` (`slow-priority-v2`, the baseline: every request waits for mock A).
+- `loadtest/host/least-latency.yaml`: `slow` with `strategy: least_latency`.
+- `loadtest/host/hedge.yaml`: `slow` with `hedge_after: 50ms`.
+
+Breaker transitions from each host gateway's log go to `runs.log`. Run from a shell where `go build` links (on macOS, `SDKROOT` as above).
 
 ### `ratelimit.js`: distributed limits across replicas
 

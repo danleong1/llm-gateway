@@ -102,7 +102,8 @@ Measured with k6 on one laptop against the compose stack, with a zero-latency mo
 
 - **Overhead:** at 100 to 3,000 req/s the gateway adds at most 1.0 ms p50 and 7.6 ms p99 over calling the upstream directly, with 0 errors in 396k requests.
 - **Distributed limits:** 200 concurrent requests split across two replicas against a 25 RPM key admit exactly 25, every run; budgets never overspend.
-- **Failover:** with 30% upstream errors the retry budget caps upstream load at 1.20x; with the primary down the circuit breaker keeps 99.96% success.
+- **Failover:** with 30% primary errors and a healthy fallback, 100% of requests succeed at 1.30x upstream load (90.3% at 1.20x before the first failover stopped counting as a retry); a primary that goes down mid-window is cut off after 20 requests (0.1 s at 200 req/s, against 2.9 s and 465 failed requests with the old tumbling window), with 0 failed requests.
+- **Routing:** with a primary that takes 200 ms, `least_latency` serves 99.97% of requests from the fast fallback (p99 3.9 ms against 214 ms).
 
 ## Configuration
 

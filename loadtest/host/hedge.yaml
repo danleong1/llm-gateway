@@ -1,0 +1,57 @@
+# Host gateway for the `slow` variant of loadtest/failover.js: as shipped.yaml,
+# but the bench route hedges to mock-b when mock A has not answered in 50ms
+# (`run.sh host`). Hedges are charged to the retry budget, so at most ~20% of
+# requests hedge. Upstreams are the two mocks only.
+listen: ":8082"
+
+providers:
+  mock:
+    type: openai
+    base_url: http://localhost:9000/v1
+  mock-b:
+    type: openai
+    base_url: http://localhost:9001/v1
+
+redis:
+  addr: localhost:6380
+  failure_mode: fail_open
+
+routes:
+  bench:
+    targets: [mock/mock-large, mock-b/mock-large]
+    hedge_after: 50ms
+
+pricing:
+  mock/mock-large: { input: 3.00, output: 15.00 }
+  mock-b/mock-large: { input: 3.00, output: 15.00 }
+
+defaults:
+  max_tokens: 512
+
+timeouts:
+  connect: 2s
+  first_token: 30s
+  total: 120s
+
+retry:
+  max_attempts: 3
+  backoff_base: 100ms
+  backoff_max: 2s
+  budget_ratio: 0.2
+  budget_burst: 10
+
+circuit_breaker:
+  window: 30s
+  min_requests: 5
+  failure_rate: 0.5
+  consecutive_failures: 20
+  open_duration: 15s
+  half_open_probes: 2
+
+teams:
+  - id: loadtest
+    rpm: 1000000
+    keys:
+      - id: loadtest-dev # gw-dev-loadtest
+        hash: sha256:833e9560d35d33d82551bb5acc01c2effd0c9d23e3cd9792006ffd11c0d82356
+        models: [bench]

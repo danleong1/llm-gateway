@@ -20,3 +20,12 @@ failover-partial-rep3  2026-12-05T22:34:53Z  2026-12-05T22:35:33Z  exit=0
 failover-partial-rep3: breaker transitions on gateway 1: 
 failover-down-fresh-window  2026-12-05T22:36:08Z  2026-12-05T22:36:49Z  exit=0
 failover-down-fresh-window: breaker transitions on gateway 1: mock/mock-large=open mock/mock-large=half_open mock/mock-large=open mock/mock-large=half_open mock/mock-large=open
+failover-partial-v2  2026-12-05T23:06:14Z  2026-12-05T23:06:54Z  exit=0
+failover-down-after-partial-v2  2026-12-05T23:06:54Z  2026-12-05T23:07:34Z  exit=0
+failover-down-fresh-window-v2  2026-12-05T23:08:09Z  2026-12-05T23:08:51Z  exit=0
+failover-slow-priority-v2  2026-12-05T23:08:51Z  2026-12-05T23:09:39Z  exit=99
+host shipped: breaker transitions: 2026-12-05T18:06:54.701829-05:00 mock/mock-large=open 2026-12-05T18:07:09.706451-05:00 mock/mock-large=half_open 2026-12-05T18:07:09.707538-05:00 mock/mock-large=open 2026-12-05T18:07:24.711355-05:00 mock/mock-large=half_open 2026-12-05T18:07:24.712297-05:00 mock/mock-large=open 2026-12-05T18:08:09.79328-05:00 mock/mock-large=half_open 2026-12-05T18:08:10.802053-05:00 mock/mock-large=closed 2026-12-05T18:08:11.8337-05:00 mock/mock-large=open 2026-12-05T18:08:26.833687-05:00 mock/mock-large=half_open 2026-12-05T18:08:26.834632-05:00 mock/mock-large=open 2026-12-05T18:08:41.838219-05:00 mock/mock-large=half_open 2026-12-05T18:08:41.838665-05:00 mock/mock-large=open 2026-12-05T18:08:56.972764-05:00 mock/mock-large=half_open 2026-12-05T18:08:57.981061-05:00 mock/mock-large=closed
+failover-slow-least-latency-v2  2026-12-05T23:09:39Z  2026-12-05T23:10:19Z  exit=0
+host least-latency: breaker transitions: 
+failover-slow-hedge-v2  2026-12-05T23:10:19Z  2026-12-05T23:10:59Z  exit=0
+host hedge: breaker transitions: 

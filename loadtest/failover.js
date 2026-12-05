@@ -5,6 +5,7 @@
 //
 //   VARIANT=partial k6 run loadtest/failover.js   # mock A: 30% of requests -> 503
 //   VARIANT=down    k6 run loadtest/failover.js   # mock A: every request -> 503
+//   VARIANT=slow    k6 run loadtest/failover.js   # mock A: answers after SLOW_MS (200)
 //
 // Faults are restored in teardown. The primary's circuit must be closed at the
 // start: setup sends healthy requests until it is (up to ~40s after a `down` run).
@@ -24,15 +25,18 @@ const VARIANTS = {
   partial: { fault: { ...ZERO_LATENCY, error_rate: 0.3, error_status: 503 }, minSuccess: 0.85, maxAttempts: 1.25 },
   // Breaker opens after a handful of failures; traffic then skips mock A.
   down: { fault: { ...ZERO_LATENCY, error_rate: 1, error_status: 503 }, minSuccess: 0.99, maxAttempts: 1.05 },
+  // No errors, a slow primary: for least_latency and hedge_after routes (loadtest/host/).
+  slow: { fault: { ...ZERO_LATENCY, latency_ms: parseInt(__ENV.SLOW_MS || '200', 10) }, minSuccess: 0.99, maxAttempts: 1.25 },
 };
 const V = VARIANTS[VARIANT];
 if (!V) {
   throw new Error(`VARIANT must be one of ${Object.keys(VARIANTS).join(', ')}`);
 }
-// Ablation runs (loadtest/ablation/) expect different numbers: override them.
+// Ablation and host runs (loadtest/ablation/, loadtest/host/) expect different numbers: override them.
 const LABEL = __ENV.LABEL || '';
 const MIN_SUCCESS = parseFloat(__ENV.MIN_SUCCESS || V.minSuccess);
 const MAX_ATTEMPTS = parseFloat(__ENV.MAX_ATTEMPTS || V.maxAttempts);
+const P99_MS = parseInt(__ENV.P99_MS || '100', 10);
 const attemptThresholds = [`avg<=${MAX_ATTEMPTS}`];
 if (__ENV.MIN_ATTEMPTS) {
   attemptThresholds.push(`avg>=${__ENV.MIN_ATTEMPTS}`);
@@ -49,6 +53,7 @@ const unexpectedStatus = new Counter('unexpected_status');
 const gwAttemptsA = new Counter('gw_upstream_attempts_mock_a');
 const gwAttemptsB = new Counter('gw_upstream_attempts_mock_b');
 const gwRequests = new Counter('gw_client_requests');
+const gwHedges = new Counter('gw_hedges');
 
 export const options = {
   scenarios: {
@@ -65,8 +70,8 @@ export const options = {
     client_success: [`rate>=${MIN_SUCCESS}`],
     attempts_per_request: attemptThresholds,
     unexpected_status: ['count==0'],
-    'http_req_duration{scenario:failover}': ['p(99)<100'],
-    'http_req_duration{scenario:failover,status:200}': ['p(99)<100'],
+    'http_req_duration{scenario:failover}': [`p(99)<${P99_MS}`],
+    'http_req_duration{scenario:failover,status:200}': [`p(99)<${P99_MS}`],
     'dropped_iterations{scenario:failover}': ['count==0'],
     'http_reqs{scenario:failover}': [`count>=${Math.floor(RATE * parseInt(DURATION, 10) * 0.99)}`],
   },
@@ -78,6 +83,7 @@ function gatewayCounts() {
     a: scrapeCounter(GW1, 'gateway_upstream_attempts_total', [`target="mock/${MOCK_MODEL}"`]),
     b: scrapeCounter(GW1, 'gateway_upstream_attempts_total', [`target="mock-b/${MOCK_MODEL}"`]),
     req: scrapeCounter(GW1, 'gateway_requests_total', ['team="loadtest"', `model="${ROUTE}"`]),
+    hedges: scrapeCounter(GW1, 'gateway_hedges_total'),
   };
 }
 
@@ -131,6 +137,7 @@ export function teardown(data) {
   gwAttemptsA.add(after.a - data.before.a);
   gwAttemptsB.add(after.b - data.before.b);
   gwRequests.add(after.req - data.before.req);
+  gwHedges.add(after.hedges - data.before.hedges);
 }
 
 export function handleSummary(data) {
@@ -152,6 +159,7 @@ export function handleSummary(data) {
     `attempts per request (hdr): avg ${fmt(val('attempts_per_request', 'avg'), 3)}, max ${val('attempts_per_request', 'max')}`,
     `upstream attempts (gateway /metrics): mock A ${a}, mock-b ${b}, total ${a + b}`,
     `upstream load factor:       ${fmt((a + b) / gwReq, 3)} upstream attempts per client request`,
+    `hedges started (gateway):   ${val('gw_hedges', 'count')}`,
     `latency all (ms):           p50 ${d('p(50)')}  p95 ${d('p(95)')}  p99 ${d('p(99)')}  max ${d('max')}`,
     `latency 200s (ms):          p50 ${d200('p(50)')}  p95 ${d200('p(95)')}  p99 ${d200('p(99)')}  max ${d200('max')}`,
     '',
