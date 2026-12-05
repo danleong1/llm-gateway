@@ -162,6 +162,8 @@ A revoked key or changed limit applies on the next request at the replica that h
 
 **Strategies pick the first target; the chain stays the fallback.** `weighted` splits traffic by weight and `least_latency` starts on the target with the lowest moving average of recent latency (time to first token for streams). Either way the rest of the chain follows in configured order, so failover works the same under every strategy. A target with no recent sample is explored by one request, so a target that was slow once is measured again rather than avoided forever.
 
+**Hedged requests cut tail latency, within the retry budget.** With `hedge_after` set on a route, an attempt that has produced no output (no response, or no first chunk of a stream) by then gets company: the next target starts alongside it, and whichever answers first is used while the other is cancelled. A cancelled loser is not a breaker failure. Hedges are charged to the retry budget, so a slow provider cannot double traffic, and only the winner is billed to the team; a loser may still have cost prompt tokens upstream, which the gateway cannot see and counts as the operator's cost of hedging (`gateway_hedges_total`).
+
 **Circuit breakers per target.** A target whose failure rate crosses a threshold is skipped for `open_duration`. Requests then fail over immediately instead of each waiting for a timeout. Half-open probes decide when to trust the target again. The failure rate is measured over a sliding window of 10 buckets, so it never restarts from a handful of samples at a window boundary; a run of `consecutive_failures` opens the breaker at once, because a rate over 30 seconds takes seconds to notice that a target went from flaky to down.
 
 **The ledger never slows a request.** Each request queues one usage row on a bounded channel, and a background writer inserts batches with `COPY`. If Postgres stalls the queue fills and rows are dropped and counted rather than delaying responses. Redis stays the admission-time copy of budget spend; a periodic reconcile raises it to the ledger's sum after Redis loses data, and never lowers it, since the ledger trails Redis by the rows still queued.
@@ -172,7 +174,7 @@ A revoked key or changed limit applies on the next request at the replica that h
 
 ## Observability
 
-- **Metrics:** requests by status, latency, time to first token, upstream attempts by outcome, failovers, tokens and cost by team and target, rate-limit and budget rejections, budget utilization, orphaned budget holds released, circuit state, Redis errors.
+- **Metrics:** requests by status, latency, time to first token, upstream attempts by outcome, failovers, hedges, tokens and cost by team and target, rate-limit and budget rejections, budget utilization, orphaned budget holds released, circuit state, Redis errors.
 - **Traces:** one span per request, with child spans for admission, every upstream attempt (`gen_ai.*` attributes) and settlement. Incoming `traceparent` headers are honored.
 - **Alerts:** multi-window burn-rate alerts for a 99.5% availability SLO, an alert when a circuit stays open, and a near-budget alert.
 - **Logs:** one JSON access line per request with IDs, tokens and cost. Prompts and completions are never logged.
@@ -201,5 +203,5 @@ Contributing: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for setup and workflo
 - [x] Postgres usage ledger and admin API for teams and keys
 - [x] Tool calling through the Anthropic adapter
 - [x] Release budget holds orphaned by a crashed replica
-- [ ] Weighted and latency-aware routing, hedged requests
+- [x] Weighted and latency-aware routing, hedged requests
 - [ ] Multiple gateway replicas behind a load balancer in compose

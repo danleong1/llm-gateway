@@ -136,6 +136,10 @@ type Route struct {
 	// latency). The other targets follow in configured order as fallbacks.
 	Strategy string `yaml:"strategy"`
 	Weights  []int  `yaml:"weights"` // weighted only: one per target
+	// HedgeAfter, if set, starts the next target alongside an attempt that has
+	// produced no output (response or first chunk) after this long; the first
+	// to answer is used and the other cancelled.
+	HedgeAfter time.Duration `yaml:"hedge_after"`
 }
 
 // Routing strategies.
@@ -307,6 +311,9 @@ func (c *Config) validate() error {
 		}
 		if err := r.checkStrategy(); err != nil {
 			return fmt.Errorf("route %q: %w", name, err)
+		}
+		if r.HedgeAfter < 0 {
+			return fmt.Errorf("route %q: hedge_after must be positive", name)
 		}
 	}
 	return nil

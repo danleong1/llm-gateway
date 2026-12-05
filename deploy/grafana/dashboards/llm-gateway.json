@@ -325,7 +325,7 @@
     },
     {
       "id": 10,
-      "title": "Failovers/s by failing target",
+      "title": "Failovers/s by failing target, hedges/s by hedge target",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -346,6 +346,15 @@
           },
           "expr": "sum by (from) (rate(gateway_failovers_total[1m]))",
           "legendFormat": "{{from}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (target) (rate(gateway_hedges_total[1m]))",
+          "legendFormat": "hedge to {{target}}"
         }
       ],
       "fieldConfig": {

@@ -9,7 +9,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 | `gateway.go` | `New` (builds every allowed target with its breaker and latency average, and the authenticator: config map or cached store lookup), `Handler` (mounts `/admin/` when a store and admin token are set), `serveReady`, `authenticate`, `teamIDs`, `serveModels`, `resolve` (model name to `route`), `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
-| `forward.go` | `forward`, `attemptPlan` (with `weightedPick`, `fastestTarget`), `chargesRetryBudget`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
+| `forward.go` | `forward`, `attemptPlan` (with `weightedPick`, `fastestTarget`), `chargesRetryBudget`, `open`, `abandon`, `commit`, `commitStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
 | `holds.go` | `SweepHolds`, the periodic release of expired budget holds; `runEvery` |
 | `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger`, `MaintainPartitions` |
@@ -33,10 +33,12 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 3. **Only retryable errors move on.** 5xx, 408, 429, 529, transport errors and our own timeouts. A non-retryable upstream 4xx is passed through with its status by `writeUpstreamError` as `upstream_error`. A request the adapter rejects before calling upstream (a `*providers.Error` with `Type` set, such as an untranslatable Anthropic tool request) is returned with that type and the adapter's message alone, for example 400 `invalid_request_error`.
 4. **Open breakers are skipped without an attempt.** If no attempt was made at all, the client gets 503 `no_healthy_providers` with `Retry-After`.
 5. **A non-stream response commits when it is written.** Nothing is written to the client until an attempt succeeds.
-6. **A stream commits on its first chunk.** `tryStream` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
+6. **A stream commits on its first chunk.** `open` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
 7. **A client disconnect is final.** The request context cancels the upstream call; `classify` returns `errClientGone`; no further attempts, and the breaker records success. A stream settles with the output produced so far (`result.tokens`).
 8. **Each attempt is bounded by `timeouts.total`.** Attempt latency and outcome for streams are measured to the first token.
 9. **Each write to the client is bounded by `timeouts.client_write`.** `serveChat` wraps the writer in `deadlineWriter`, which refreshes the connection's write deadline before every write and flush. A client that stays connected but stops reading fails a write, which cancels the request context: from there it is a client disconnect (7), so the request settles well before `budget.hold_ttl`. The bound is per write, so long streams to a reading client are unaffected.
+10. **Hedging (`hedge_after` on a route).** Each attempt runs `open` in its own goroutine. If an attempt has no output (full response, or first chunk) after `hedge_after`, `forward` starts the next target in the plan alongside it, if that is a different target, the retry budget allows one more retry (hedges are always charged) and its breaker allows it; `gateway_hedges_total{target}` counts it. At most two attempts are in flight, and hedges use up plan entries, so a request still makes at most `retry.max_attempts` attempts. The first attempt with output is committed; `abandon` cancels the other with `errLostRace`. A cancelled loser records success in its breaker (it did not fail) and outcome `lost_race`; a loser whose stream opened in the same instant is closed and recorded by `abandon`. Each attempt that failed while the other was still running is a normal failure, and a non-retryable error is returned only once neither attempt can still answer.
+11. **Only the winner is billed.** `settle` prices the winner's usage. A cancelled loser may still have cost prompt tokens upstream (providers can bill for a request cancelled after prefill started); the gateway cannot see that, so it is not charged to the team. It is a cost of hedging, bounded by the retry budget and visible as `gateway_hedges_total` times the prompt size.
 
 ## Observability invariants
 
@@ -66,6 +68,13 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestWeightedRoutePicksFirstTargetByWeight`: draws from `[0, sum(weights))` via `Gateway.intN`.
 - `TestWeightedRouteFallsBackToTheRestOfTheChain`: after the pick, the chain in configured order.
 - `TestLeastLatencyRoutePrefersFastestTarget`: each unmeasured target is explored once, then the faster serves; streams are measured apart.
+
+`hedge_test.go`:
+
+- `TestHedgeWinsWhenPrimaryIsSlow` (non-streaming and streaming): the hedge to b answers; a is cancelled upstream, counted `lost_race`, not a breaker failure, not billed.
+- `TestNoHedgeWhenPrimaryIsFast`
+- `TestHedgeLoserIsRecordedOnceAsSuccess`: a half-open target that loses two hedges uses and then closes both probe slots (seen red with the loser recorded as a failure, and recorded twice).
+- `TestAbandonClosesAndRecordsAStreamThatOpenedLate` (seen red without the `Record`).
 
 `models_test.go`:
 

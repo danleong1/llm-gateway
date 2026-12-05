@@ -50,6 +50,9 @@ budget:
 #   priority (default)  the first target
 #   weighted            at random, with weights: [one per target]
 #   least_latency       lowest recent latency (to first token for streams)
+# hedge_after (optional) starts the next target alongside an attempt that has
+# no response or first chunk by then; the first to answer wins, the other is
+# cancelled. Hedges are charged to the retry budget.
 routes:
   local:
     targets: [ollama/llama3.2]
@@ -60,6 +63,7 @@ routes:
   #   targets: [openai/<model>, anthropic/claude-haiku-5-5]
   #   strategy: weighted
   #   weights: [3, 1] # 75% start on openai, 25% on anthropic
+  #   hedge_after: 2s
 
 defaults:
   max_tokens: 1024

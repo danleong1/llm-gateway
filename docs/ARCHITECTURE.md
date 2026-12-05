@@ -26,7 +26,7 @@ How a chat request moves through the gateway, which package does what, and which
    - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`, and `setRateLimitHeaders` reports what is left. 429 on rejection.
    - `holdBudget` reserves `estCostMicros` with `budget.Monthly.Reserve`. 402 on rejection, and `admit` refunds the TPM charge.
    - Redis errors in either step go to `redisDown`, which applies `redis.failure_mode`.
-7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`, whose first target is chosen by the route's strategy. Per attempt: spend a retry with `RetryBudget.TryRetry` if `chargesRetryBudget` says so (not for the first attempt, nor for the first move to a different target), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then call `tryComplete` or `tryStream`. A committed attempt returns; otherwise `classify` decides whether to try again.
+7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`, whose first target is chosen by the route's strategy. Per attempt: spend a retry with `RetryBudget.TryRetry` if `chargesRetryBudget` says so (not for the first attempt, nor for the first move to a different target), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then run `open` in its own goroutine, which waits for the attempt's output (a full response, or a stream's first chunk) without writing to the client. On a route with `hedge_after`, an attempt with no output by then gets a hedge: the next target in the plan, started alongside it. The first attempt with output is written by `commit` (`commitStream` relays a stream); `abandon` cancels the other. Otherwise `classify` decides whether to try again.
 8. **Settle.** `settle` runs with a context detached from the client (`context.WithoutCancel`, 2s timeout). It takes usage from `result.tokens`, prices it with `pricing.Table.Micros`, refunds or charges the TPM difference with `refundTokens`, and calls `Monthly.Settle` on the hold.
 
 ## Package map
@@ -89,7 +89,8 @@ One rule, one function. Extend the owner; do not write a second version.
 | May this target take traffic now? | `router.Breaker.Allow` |
 | Did the target fail? | `router.Breaker.Record` |
 | Is an error retryable? | `classify`, on top of `providers.IsRetryable` and `providers.RetryableStatus` |
-| When a stream commits to a target | `tryStream` (first chunk received before `timeouts.first_token`) |
+| When a stream commits to a target | `open` (first chunk received before `timeouts.first_token`), then `commitStream` |
+| Whether to hedge, and which attempt wins | `forward` (first with output; `abandon` cancels and records the loser) |
 | How long one write to the client may block | `deadlineWriter` (`timeouts.client_write`) |
 | Client-facing error body | `openai.WriteError`; in-band after commit: `writeStreamError` |
 | Upstream 4xx pass-through, adapter rejections | `writeUpstreamError` |

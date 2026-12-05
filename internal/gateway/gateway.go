@@ -247,9 +247,10 @@ func (g *Gateway) newBreaker(name string) *router.Breaker {
 // route is what a model name resolves to: its targets in configured order and
 // how a request picks the first one (see attemptPlan).
 type route struct {
-	targets  []target
-	strategy string
-	weights  []int
+	targets    []target
+	strategy   string
+	weights    []int
+	hedgeAfter time.Duration // 0: no hedging
 }
 
 // resolve maps the client's model to a route: a logical route ("smart") gives
@@ -259,7 +260,7 @@ func (g *Gateway) resolve(model string) (route, error) {
 	rt := route{strategy: config.Priority}
 	names := []string{model}
 	if r, ok := g.cfg.Routes[model]; ok {
-		names, rt.strategy, rt.weights = r.Targets, r.Strategy, r.Weights
+		names, rt.strategy, rt.weights, rt.hedgeAfter = r.Targets, r.Strategy, r.Weights, r.HedgeAfter
 	}
 	rt.targets = make([]target, 0, len(names))
 	for _, n := range names {
