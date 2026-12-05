@@ -25,6 +25,10 @@ redis:
   addr: redis:6379
   failure_mode: fail_open
 
+# Teams, keys and the usage ledger live in Postgres ($DATABASE_URL); the teams
+# below are seeded into it on startup.
+store: postgres
+
 routes:
   local:
     targets: [ollama/llama3.2]

@@ -1,7 +1,7 @@
-# Local stack: gateway, mock provider, Redis, Prometheus, Grafana, Jaeger.
+# Local stack: gateway, mock provider, Redis, Postgres, Prometheus, Grafana, Jaeger.
 # For load tests (loadtest/) there is also a second gateway replica (gateway-2,
-# same config and Redis) and a second mock provider (mock-b), so failover under
-# load never reaches Ollama or a real provider.
+# same config, Redis and Postgres) and a second mock provider (mock-b), so
+# failover under load never reaches Ollama or a real provider.
 # Ollama runs natively on the host (for GPU access) and is reached at
 # host.docker.internal:11434.
 name: llm-gateway
@@ -17,11 +17,19 @@ services:
         required: false
     environment:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      DATABASE_URL: postgres://gateway:gateway@postgres:5432/gateway?sslmode=disable
+      # Dev-only admin token for /admin and gwctl. Never reuse it outside this stack.
+      GATEWAY_ADMIN_TOKEN: gw-dev-admin
     extra_hosts: ["host.docker.internal:host-gateway"]
-    depends_on: [redis, mock, mock-b, jaeger]
+    depends_on:
+      redis: {condition: service_started}
+      mock: {condition: service_started}
+      mock-b: {condition: service_started}
+      jaeger: {condition: service_started}
+      postgres: {condition: service_healthy}
 
-  # Second replica: shares Redis, so rate limits and budgets are enforced
-  # across both. Used by loadtest/ratelimit.js.
+  # Second replica: shares Redis and Postgres, so rate limits, budgets, keys and
+  # the ledger are shared across both. Used by loadtest/ratelimit.js.
   gateway-2:
     build: ..
     command: ["-config", "/etc/gateway/gateway.yaml"]
@@ -32,8 +40,15 @@ services:
         required: false
     environment:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      DATABASE_URL: postgres://gateway:gateway@postgres:5432/gateway?sslmode=disable
+      GATEWAY_ADMIN_TOKEN: gw-dev-admin
     extra_hosts: ["host.docker.internal:host-gateway"]
-    depends_on: [redis, mock, mock-b, jaeger]
+    depends_on:
+      redis: {condition: service_started}
+      mock: {condition: service_started}
+      mock-b: {condition: service_started}
+      jaeger: {condition: service_started}
+      postgres: {condition: service_healthy}
 
   mock:
     build: ..
@@ -49,6 +64,20 @@ services:
   redis:
     image: redis:8.0-alpine
     ports: ["6380:6379"]
+
+  postgres:
+    image: postgres:19-alpine
+    ports: ["5433:5432"]
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: gateway
+      POSTGRES_DB: gateway
+    volumes: ["pgdata:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "gateway", "-d", "gateway"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
 
   prometheus:
     image: prom/prometheus:v3.4.0
@@ -75,3 +104,6 @@ services:
   jaeger:
     image: jaegertracing/jaeger:2.6.0
     ports: ["16686:16686"]
+
+volumes:
+  pgdata:

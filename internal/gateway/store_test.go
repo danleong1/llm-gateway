@@ -101,3 +101,18 @@ func TestSweeperCoversStoreTeams(t *testing.T) {
 		t.Errorf("reserved = %s after the sweep, want 0", got)
 	}
 }
+
+// A failed partition run is counted and logged, never fatal; without a store
+// the job returns at once.
+func TestPartitionJobCountsStoreErrors(t *testing.T) {
+	upstreams := map[string]http.Handler{"a": okUpstream("hi")}
+	newHarness(t, strings.Replace(storeConfig, "store: postgres\n", "", 1), upstreams).gw.MaintainPartitions(context.Background())
+
+	h := newStoreHarness(t, storeConfig, upstreams)
+	h.gw.ensurePartitions(context.Background())
+	h.st.Close()
+	h.gw.ensurePartitions(context.Background())
+	if want := `gateway_store_errors_total{op="partitions"} 1`; !strings.Contains(h.metrics(), want) {
+		t.Errorf("metrics missing %s", want)
+	}
+}
