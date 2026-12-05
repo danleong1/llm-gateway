@@ -6,7 +6,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 | File | Holds |
 |---|---|
-| `gateway.go` | `New` (builds every allowed target and its breaker, and the authenticator: config map or cached store lookup), `Handler`, `serveReady`, `authenticate`, `teamIDs`, `serveModels`, `resolve`, `newBreaker` |
+| `gateway.go` | `New` (builds every allowed target and its breaker, and the authenticator: config map or cached store lookup), `Handler` (mounts `/admin/` when a store and admin token are set), `serveReady`, `authenticate`, `teamIDs`, `serveModels`, `resolve`, `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
 | `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
@@ -76,6 +76,11 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestKeysAndLimitsComeFromStore`: seeded and store-created keys authenticate; RPM and budget come from the store's team row.
 - `TestStoreDownIsServiceUnavailable`: an unreachable store is 503 `service_unavailable`, never 401; counted in `gateway_store_errors_total{op="auth"}`; `/readyz` 503.
 - `TestSweeperCoversStoreTeams`: holds of teams that exist only in Postgres are swept.
+
+`admin_test.go` (store harness, which sets an admin token):
+
+- `TestAdminAPIOnlyWithStoreAndToken`: `/admin` is 404 with `store: config`.
+- `TestAdminChangesApplyWithoutRestart`: a team and key made through `/admin` serve traffic; a PATCH to RPM or budget applies to the next request; a revoked key is 401 on the next request.
 
 `redis_test.go` (miniredis closed mid-test):
 

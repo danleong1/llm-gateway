@@ -19,7 +19,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const testKey = "gw-test-key"
+const (
+	testKey        = "gw-test-key"
+	testAdminToken = "test-admin-token"
+)
 
 // harness is a gateway wired to fake upstreams and an in-memory Redis, and
 // optionally to a real Postgres store.
@@ -68,6 +71,7 @@ func buildHarness(t *testing.T, yaml string, upstreams map[string]http.Handler, 
 			t.Fatal(err)
 		}
 		opts.Store = st
+		opts.AdminToken = testAdminToken
 	}
 	gw, err := New(cfg, opts)
 	if err != nil {

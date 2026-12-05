@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/danleong1/llm-gateway/internal/admin"
 	"github.com/danleong1/llm-gateway/internal/auth"
 	"github.com/danleong1/llm-gateway/internal/budget"
 	"github.com/danleong1/llm-gateway/internal/config"
@@ -39,6 +40,7 @@ type Gateway struct {
 	targets map[string]target // every allowed "provider/model", from config.Targets
 	rdb     *redis.Client
 	store   *store.Store       // nil unless store is postgres
+	admin   http.Handler       // nil unless a store and an admin token are set
 	limiter *ratelimit.Limiter // nil when Redis is not configured
 	budgets *budget.Monthly    // nil when Redis is not configured
 	retries *router.RetryBudget
@@ -55,6 +57,8 @@ type Options struct {
 	// Store is optional; with it, keys and teams come from Postgres instead of
 	// cfg.Teams. It must be migrated and seeded already.
 	Store *store.Store
+	// AdminToken enables the admin API under /admin, which needs Store.
+	AdminToken string
 }
 
 func New(cfg *config.Config, opts Options) (*Gateway, error) {
@@ -93,6 +97,12 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		tracer:  otel.Tracer("llm-gateway"),
 		log:     opts.Logger,
 	}
+	switch {
+	case opts.AdminToken != "" && opts.Store != nil:
+		g.admin = admin.New(opts.Store, authn, opts.AdminToken, opts.Logger)
+	case opts.AdminToken != "":
+		opts.Logger.Warn("admin token set but store is not postgres: the admin API is disabled")
+	}
 	if opts.Redis != nil {
 		g.limiter = ratelimit.New(opts.Redis)
 		g.budgets = budget.NewMonthly(opts.Redis, cfg.Budget.HoldTTL)
@@ -130,6 +140,9 @@ func (g *Gateway) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("GET /readyz", g.serveReady)
+	if g.admin != nil {
+		mux.Handle("/admin/", g.admin)
+	}
 	return mux
 }
 

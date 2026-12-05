@@ -11,6 +11,7 @@ How a chat request moves through the gateway, which package does what, and which
 | `POST /v1/chat/completions` | `serveChat` |
 | `GET /v1/models` | `serveModels` (bearer key required; lists the route names and allowed `provider/model` targets that the key's allowlist permits) |
 | `GET /metrics` | `Metrics.Handler` (OpenMetrics, with exemplars) |
+| `/admin/...` | `internal/admin` (only with `store: postgres` and `GATEWAY_ADMIN_TOKEN`; see [admin README](../internal/admin/README.md)) |
 | `GET /healthz` | always 200 |
 | `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`, and Postgres when it is the store) |
 
@@ -34,7 +35,7 @@ How a chat request moves through the gateway, which package does what, and which
 |---|---|
 | `cmd/gateway` | Loads config, starts tracing, connects Redis, runs the budget hold sweeper, serves, drains on SIGTERM (30s). Flag: `-config`. |
 | `cmd/mock-provider` | OpenAI-compatible fake with runtime faults at `/admin/faults`. Flag: `-addr` (default `:9000`). |
-| `cmd/gwctl` | `genkey` and `hash <key>`. |
+| `cmd/gwctl` | `genkey` and `hash <key>`; `team create\|list`, `key create\|revoke`, `usage` against the admin API (`-url`/`GATEWAY_URL`, `-token`/`GATEWAY_ADMIN_TOKEN`). |
 | `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |
 | `internal/ratelimit` | Token buckets in Redis via `take.lua` and `adjust.lua`. [README](../internal/ratelimit/README.md) |
 | `internal/budget` | Monthly reserve-then-settle budgets in Redis. [README](../internal/budget/README.md) |
@@ -42,7 +43,9 @@ How a chat request moves through the gateway, which package does what, and which
 | `internal/providers` | `Provider` and `Stream` interfaces, `*providers.Error` classification, `SSEReader`. |
 | `internal/providers/openaicompat` | Pass-through adapter for OpenAI, Ollama and the mock. |
 | `internal/providers/anthropic` | Translates OpenAI chat to the Messages API and back, including streams. |
-| `internal/auth` | Key hashing, lookup, model allowlist. |
+| `internal/auth` | Key hashing, lookup (config map or cached `KeyStore`), model allowlist. |
+| `internal/admin` | Admin API: teams, keys, usage. [README](../internal/admin/README.md) |
+| `internal/store` | Postgres: migrations, teams, keys, usage ledger, partitions. [README](../internal/store/README.md) |
 | `internal/config` | YAML loading, defaults, validation (`config.Parse`). |
 | `internal/openai` | Client-facing wire types, `ParseRequest`, token estimates, `WriteError`. |
 | `internal/pricing` | USD-per-1M-token table to micro-dollars. |
@@ -88,6 +91,8 @@ One rule, one function. Extend the owner; do not write a second version.
 | Metrics, span attributes, access log for a request | `observe` |
 | Attempt metrics and span | `startAttempt` |
 | Is the gateway ready? | `serveReady` |
+| Is the admin token right? | `admin.requireToken` |
+| When an admin change reaches admission | `Authenticator.InvalidateTeam` / `Invalidate` on this replica; `postgres.key_cache_ttl` elsewhere |
 
 ## Redis keys
 
