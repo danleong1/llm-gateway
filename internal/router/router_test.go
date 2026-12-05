@@ -211,6 +211,48 @@ func TestRetryBudget(t *testing.T) {
 	}
 }
 
+func TestLatencyMovingAverage(t *testing.T) {
+	l := NewLatency()
+	if _, ok := l.Average(false); ok {
+		t.Fatal("no average before the first sample")
+	}
+	l.Observe(false, 100*time.Millisecond)
+	l.Observe(false, 200*time.Millisecond)
+	if avg, ok := l.Average(false); !ok || avg != 120*time.Millisecond {
+		t.Errorf("average = %v, %v; want 120ms (100ms moved a fifth of the way to 200ms)", avg, ok)
+	}
+	if _, ok := l.Average(true); ok {
+		t.Error("non-streaming samples must not count for streams")
+	}
+}
+
+func TestLatencyExploresUnmeasuredAndStaleTargetsOnce(t *testing.T) {
+	c := newClock()
+	l := NewLatency()
+	l.now = c.now
+	if !l.Explore(false) {
+		t.Fatal("a target with no sample should be explored")
+	}
+	if l.Explore(false) {
+		t.Fatal("only one request should explore it at a time")
+	}
+	l.Observe(false, time.Second)
+	c.advance(29 * time.Second)
+	if l.Explore(false) {
+		t.Fatal("a recent sample needs no exploration")
+	}
+	c.advance(time.Second)
+	if !l.Explore(false) {
+		t.Fatal("a 30s-old sample should be explored again")
+	}
+	if l.Explore(false) {
+		t.Fatal("the stale target was already claimed")
+	}
+	if !l.Explore(true) {
+		t.Fatal("streams are explored separately")
+	}
+}
+
 func TestBackoffBounds(t *testing.T) {
 	for n := 1; n <= 40; n++ {
 		d := Backoff(n, 100*time.Millisecond, 2*time.Second)

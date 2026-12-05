@@ -46,11 +46,20 @@ budget:
   # A value not above that worst case is rejected.
 
 # Logical model names clients can request, each an ordered fallback chain.
+# strategy picks each request's first target; the others follow in order:
+#   priority (default)  the first target
+#   weighted            at random, with weights: [one per target]
+#   least_latency       lowest recent latency (to first token for streams)
 routes:
   local:
     targets: [ollama/llama3.2]
   demo:
     targets: [mock/mock-large, ollama/llama3.2]
+    strategy: priority
+  # split:
+  #   targets: [openai/<model>, anthropic/claude-haiku-5-5]
+  #   strategy: weighted
+  #   weights: [3, 1] # 75% start on openai, 25% on anthropic
 
 defaults:
   max_tokens: 1024

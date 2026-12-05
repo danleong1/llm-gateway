@@ -6,10 +6,10 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 | File | Holds |
 |---|---|
-| `gateway.go` | `New` (builds every allowed target and its breaker, and the authenticator: config map or cached store lookup), `Handler` (mounts `/admin/` when a store and admin token are set), `serveReady`, `authenticate`, `teamIDs`, `serveModels`, `resolve`, `newBreaker` |
+| `gateway.go` | `New` (builds every allowed target with its breaker and latency average, and the authenticator: config map or cached store lookup), `Handler` (mounts `/admin/` when a store and admin token are set), `serveReady`, `authenticate`, `teamIDs`, `serveModels`, `resolve` (model name to `route`), `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
-| `forward.go` | `forward`, `attemptPlan`, `chargesRetryBudget`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
+| `forward.go` | `forward`, `attemptPlan` (with `weightedPick`, `fastestTarget`), `chargesRetryBudget`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
 | `holds.go` | `SweepHolds`, the periodic release of expired budget holds; `runEvery` |
 | `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger`, `MaintainPartitions` |
@@ -28,7 +28,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 ## Forwarding invariants
 
-1. **`attemptPlan` wraps the chain** (`a, b, a, ...`) up to `retry.max_attempts`, so a single-target route still gets retries.
+1. **`attemptPlan` builds each request's attempt order.** The route's `strategy` picks the first target: `priority` the first in the chain, `weighted` one at random by `weights` (`weightedPick`, drawing from `Gateway.intN`), `least_latency` the lowest moving average of successful attempt latency (`fastestTarget`; streams and non-streaming calls are averaged apart, and a target with no sample for 30s is explored by one request). The other targets follow in configured order, and the plan wraps (`a, b, a, ...`) up to `retry.max_attempts`, so a single-target route still gets retries. A `provider/model` request is a one-target `priority` route. Every successful attempt feeds its target's average in `startAttempt`, whatever the route's strategy.
 2. **The retry budget charges retries, not the first failover.** `chargesRetryBudget`: the second attempt is free when it goes to a different target than the first; a retry of the same target and every attempt after the second spend a retry.
 3. **Only retryable errors move on.** 5xx, 408, 429, 529, transport errors and our own timeouts. A non-retryable upstream 4xx is passed through with its status by `writeUpstreamError` as `upstream_error`. A request the adapter rejects before calling upstream (a `*providers.Error` with `Type` set, such as an untranslatable Anthropic tool request) is returned with that type and the adapter's message alone, for example 400 `invalid_request_error`.
 4. **Open breakers are skipped without an attempt.** If no attempt was made at all, the client gets 503 `no_healthy_providers` with `Retry-After`.
@@ -60,6 +60,12 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestCircuitOpensAndSkipsTarget`, `TestAllTargetsFail`
 - `TestFailoverToHealthyTargetIsNotChargedToRetryBudget`: 30% primary errors, a nearly empty retry budget and a healthy fallback: every request succeeds.
 - `TestRetryBudgetCapsSameTargetRetries` (single-target route), `TestRetryBudgetChargesAttemptsBeyondTheSecond`
+
+`routing_test.go`:
+
+- `TestWeightedRoutePicksFirstTargetByWeight`: draws from `[0, sum(weights))` via `Gateway.intN`.
+- `TestWeightedRouteFallsBackToTheRestOfTheChain`: after the pick, the chain in configured order.
+- `TestLeastLatencyRoutePrefersFastestTarget`: each unmeasured target is explored once, then the faster serves; streams are measured apart.
 
 `models_test.go`:
 

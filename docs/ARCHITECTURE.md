@@ -26,7 +26,7 @@ How a chat request moves through the gateway, which package does what, and which
    - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`, and `setRateLimitHeaders` reports what is left. 429 on rejection.
    - `holdBudget` reserves `estCostMicros` with `budget.Monthly.Reserve`. 402 on rejection, and `admit` refunds the TPM charge.
    - Redis errors in either step go to `redisDown`, which applies `redis.failure_mode`.
-7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`. Per attempt: spend a retry with `RetryBudget.TryRetry` if `chargesRetryBudget` says so (not for the first attempt, nor for the first move to a different target), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then call `tryComplete` or `tryStream`. A committed attempt returns; otherwise `classify` decides whether to try again.
+7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`, whose first target is chosen by the route's strategy. Per attempt: spend a retry with `RetryBudget.TryRetry` if `chargesRetryBudget` says so (not for the first attempt, nor for the first move to a different target), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then call `tryComplete` or `tryStream`. A committed attempt returns; otherwise `classify` decides whether to try again.
 8. **Settle.** `settle` runs with a context detached from the client (`context.WithoutCancel`, 2s timeout). It takes usage from `result.tokens`, prices it with `pricing.Table.Micros`, refunds or charges the TPM difference with `refundTokens`, and calls `Monthly.Settle` on the hold.
 
 ## Package map
@@ -39,7 +39,7 @@ How a chat request moves through the gateway, which package does what, and which
 | `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |
 | `internal/ratelimit` | Token buckets in Redis via `take.lua` and `adjust.lua`. [README](../internal/ratelimit/README.md) |
 | `internal/budget` | Monthly reserve-then-settle budgets in Redis. [README](../internal/budget/README.md) |
-| `internal/router` | `Breaker`, `RetryBudget`, `Backoff`. [README](../internal/router/README.md) |
+| `internal/router` | `Breaker`, `RetryBudget`, `Backoff`, `Latency`. [README](../internal/router/README.md) |
 | `internal/providers` | `Provider` and `Stream` interfaces, `*providers.Error` classification, `SSEReader`. |
 | `internal/providers/openaicompat` | Pass-through adapter for OpenAI, Ollama and the mock. |
 | `internal/providers/anthropic` | Translates OpenAI chat to the Messages API and back, including streams. |
@@ -64,7 +64,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | Which teams exist (sweeper, reconciler) | `Gateway.teamIDs` |
 | How a key is hashed | `auth.HashKey` |
 | May this key use this model? | `auth.Principal.Allows` |
-| Which targets does a model name map to? | `Gateway.resolve` |
+| Which targets does a model name map to, with which strategy? | `Gateway.resolve` |
 | Which concrete `provider/model` targets exist at all | `config.Config.Targets` |
 | Prompt token estimate | `openai.Request.EstimatePromptTokens` |
 | Output token cap | `openai.Request.MaxOutputTokens`, falling back to `defaults.max_tokens` in `serveChat` |
@@ -81,7 +81,8 @@ One rule, one function. Extend the owner; do not write a second version.
 | How long a hold lives (default and floor) | `config.Config.MaxRequestDuration` |
 | Tokens and micro-dollars to charge | `result.tokens`, `pricing.Table.Micros` |
 | What happens when Redis is down during admission | `redisDown` |
-| Which target each attempt goes to | `attemptPlan` |
+| Which target each attempt goes to (`priority`, `weighted`, `least_latency`) | `attemptPlan` |
+| A target's recent latency, and when to measure it again | `router.Latency`, fed by `startAttempt` |
 | Does this attempt spend a retry? (the first move to a different target is free) | `chargesRetryBudget` |
 | May we retry at all? | `router.RetryBudget.TryRetry` |
 | How long to wait before retrying the same target | `router.Backoff` |

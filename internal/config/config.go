@@ -131,7 +131,19 @@ func (p ProviderConfig) APIKey() string {
 // "provider/model" targets.
 type Route struct {
 	Targets []string `yaml:"targets"`
+	// Strategy picks each request's first target: "priority" (the first one),
+	// "weighted" (at random, by Weights) or "least_latency" (the lowest recent
+	// latency). The other targets follow in configured order as fallbacks.
+	Strategy string `yaml:"strategy"`
+	Weights  []int  `yaml:"weights"` // weighted only: one per target
 }
+
+// Routing strategies.
+const (
+	Priority     = "priority"
+	Weighted     = "weighted"
+	LeastLatency = "least_latency"
+)
 
 type Defaults struct {
 	MaxTokens int `yaml:"max_tokens"` // used when the client sets no output cap
@@ -178,6 +190,10 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Defaults.MaxTokens == 0 {
 		c.Defaults.MaxTokens = 1024
+	}
+	for name, r := range c.Routes {
+		setDefault(&r.Strategy, Priority)
+		c.Routes[name] = r
 	}
 	setDefault(&c.Retry.MaxAttempts, 3)
 	setDefault(&c.Retry.BackoffBase, 100*time.Millisecond)
@@ -289,6 +305,30 @@ func (c *Config) validate() error {
 				return fmt.Errorf("route %q: %w", name, err)
 			}
 		}
+		if err := r.checkStrategy(); err != nil {
+			return fmt.Errorf("route %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (r Route) checkStrategy() error {
+	switch r.Strategy {
+	case Priority, LeastLatency:
+		if len(r.Weights) > 0 {
+			return fmt.Errorf("weights are only used by strategy %s", Weighted)
+		}
+	case Weighted:
+		if len(r.Weights) != len(r.Targets) {
+			return fmt.Errorf("strategy %s needs one weight per target", Weighted)
+		}
+		for _, w := range r.Weights {
+			if w <= 0 {
+				return fmt.Errorf("weights must be positive")
+			}
+		}
+	default:
+		return fmt.Errorf("unknown strategy %q (want %s, %s or %s)", r.Strategy, Priority, Weighted, LeastLatency)
 	}
 	return nil
 }

@@ -66,6 +66,24 @@ budget: {hold_ttl: 1h, sweep_interval: 5s}
 	}
 }
 
+func TestRouteStrategyDefaultsToPriority(t *testing.T) {
+	c, err := Parse([]byte(`
+providers: {a: {type: openai, base_url: "http://a"}}
+routes:
+  m: {targets: [a/x]}
+  w: {targets: [a/x, a/y], strategy: weighted, weights: [3, 1]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Routes["m"].Strategy; got != Priority {
+		t.Errorf("default strategy = %q, want %q", got, Priority)
+	}
+	if got := c.Routes["w"]; got.Strategy != Weighted || !slices.Equal(got.Weights, []int{3, 1}) {
+		t.Errorf("weighted route = %+v", got)
+	}
+}
+
 func TestUnknownKeysAreRejected(t *testing.T) {
 	_, err := Parse([]byte(`retry: {max_attempt: 3}`))
 	if err == nil || !strings.Contains(err.Error(), "max_attempt") {
@@ -97,6 +115,10 @@ func TestValidationErrors(t *testing.T) {
 		{"negative ledger flush interval", `postgres: {ledger_flush_interval: -1s}`, "ledger_flush_interval"},
 		{"negative reconcile interval", `postgres: {reconcile_interval: -1s}`, "reconcile_interval"},
 		{"negative consecutive failures", `circuit_breaker: {consecutive_failures: -1}`, "consecutive_failures"},
+		{"unknown strategy", providers + `routes: {m: {targets: [a/x], strategy: random}}`, `unknown strategy "random"`},
+		{"weighted without weights", providers + `routes: {m: {targets: [a/x, a/y], strategy: weighted}}`, "one weight per target"},
+		{"weights for another strategy", providers + `routes: {m: {targets: [a/x], weights: [1]}}`, "only used by strategy weighted"},
+		{"zero weight", providers + `routes: {m: {targets: [a/x, a/y], strategy: weighted, weights: [1, 0]}}`, "positive"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))

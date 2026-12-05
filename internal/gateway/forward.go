@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/danleong1/llm-gateway/internal/config"
 	"github.com/danleong1/llm-gateway/internal/openai"
 	"github.com/danleong1/llm-gateway/internal/providers"
 	"github.com/danleong1/llm-gateway/internal/router"
@@ -45,15 +47,63 @@ func (r result) tokens(estPrompt int) (in, out int) {
 	return estPrompt, (r.outChars + 3) / 4
 }
 
-// attemptPlan lists which target each attempt goes to: down the chain in order,
-// wrapping around if there are more attempts than targets, so a single-target
-// route still gets retries.
-func attemptPlan(targets, maxAttempts int) []int {
-	plan := make([]int, maxAttempts)
+// attemptPlan lists which target each attempt goes to. The route's strategy
+// picks the first target: the first in the chain (priority), one at random by
+// weight (weighted), or the fastest recently (least_latency). The rest of the
+// chain follows in configured order, and the plan wraps around if there are
+// more attempts than targets, so a single-target route still gets retries.
+func (g *Gateway) attemptPlan(rt route, stream bool) []int {
+	first := 0
+	switch rt.strategy {
+	case config.Weighted:
+		first = weightedPick(rt.weights, g.intN)
+	case config.LeastLatency:
+		first = fastestTarget(rt.targets, stream)
+	}
+	order := []int{first}
+	for i := range rt.targets {
+		if i != first {
+			order = append(order, i)
+		}
+	}
+	plan := make([]int, g.cfg.Retry.MaxAttempts)
 	for i := range plan {
-		plan[i] = i % targets
+		plan[i] = order[i%len(order)]
 	}
 	return plan
+}
+
+// weightedPick returns index i with probability weights[i] / sum(weights).
+func weightedPick(weights []int, intN func(int) int) int {
+	total := 0
+	for _, w := range weights {
+		total += w
+	}
+	r := intN(total)
+	for i, w := range weights {
+		if r < w {
+			return i
+		}
+		r -= w
+	}
+	return len(weights) - 1
+}
+
+// fastestTarget returns the first target that is due a latency measurement
+// (claiming it), or else the one with the lowest moving average.
+func fastestTarget(targets []target, stream bool) int {
+	for i, t := range targets {
+		if t.latency.Explore(stream) {
+			return i
+		}
+	}
+	fastest, lowest := 0, time.Duration(math.MaxInt64)
+	for i, t := range targets {
+		if avg, ok := t.latency.Average(stream); ok && avg < lowest {
+			fastest, lowest = i, avg
+		}
+	}
+	return fastest
 }
 
 // chargesRetryBudget reports whether the next attempt, to target idx, spends a
@@ -73,13 +123,13 @@ func chargesRetryBudget(attempts, idx, prev int) bool {
 // Targets whose circuit breaker is open are skipped without an attempt.
 // Retrying the same target waits a jittered backoff; moving to a different
 // target does not.
-func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *openai.Request, targets []target, start time.Time) result {
+func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *openai.Request, rt route, start time.Time) result {
 	g.retries.OnRequest()
 	var lastErr error
 	prev := -1
 	attempts := 0
-	for _, idx := range attemptPlan(len(targets), g.cfg.Retry.MaxAttempts) {
-		t := &targets[idx]
+	for _, idx := range g.attemptPlan(rt, req.Stream) {
+		t := &rt.targets[idx]
 		charged := chargesRetryBudget(attempts, idx, prev)
 		if charged && !g.retries.TryRetry() {
 			break
@@ -139,7 +189,7 @@ func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *opena
 }
 
 func (g *Gateway) tryComplete(ctx context.Context, w http.ResponseWriter, req *openai.Request, t *target, attempt int) (result, error, bool) {
-	ctx, done := g.startAttempt(ctx, t, attempt)
+	ctx, done := g.startAttempt(ctx, t, attempt, req.Stream)
 	actx, cancel := context.WithTimeoutCause(ctx, g.cfg.Timeouts.Total, errAttemptTimeout)
 	defer cancel()
 
@@ -163,7 +213,7 @@ func (g *Gateway) tryComplete(ctx context.Context, w http.ResponseWriter, req *o
 // still fail over; after it, the response belongs to this target and a failure
 // can only be reported in-band as an SSE error event.
 func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *openai.Request, t *target, attempt int, start time.Time) (result, error, bool) {
-	ctx, done := g.startAttempt(ctx, t, attempt)
+	ctx, done := g.startAttempt(ctx, t, attempt, req.Stream)
 	actx, cancel := context.WithTimeoutCause(ctx, g.cfg.Timeouts.Total, errAttemptTimeout)
 	defer cancel()
 	sctx, scancel := context.WithCancelCause(actx)
@@ -252,8 +302,9 @@ func classify(clientCtx, attemptCtx context.Context, t *target, err error) error
 }
 
 // startAttempt opens a span for one upstream attempt and returns a function
-// that records its outcome in the span and in attempt metrics.
-func (g *Gateway) startAttempt(ctx context.Context, t *target, attempt int) (context.Context, func(error)) {
+// that records its outcome in the span and in attempt metrics, and the latency
+// of a successful attempt for least_latency routing.
+func (g *Gateway) startAttempt(ctx context.Context, t *target, attempt int, stream bool) (context.Context, func(error)) {
 	ctx, span := g.tracer.Start(ctx, "upstream.attempt", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
 		attribute.String("gen_ai.system", t.provider.Name()),
 		attribute.String("gen_ai.request.model", t.model),
@@ -262,11 +313,14 @@ func (g *Gateway) startAttempt(ctx context.Context, t *target, attempt int) (con
 	))
 	begin := time.Now()
 	return ctx, func(err error) {
+		took := time.Since(begin)
 		outcome := attemptOutcome(err)
 		g.m.Attempts.WithLabelValues(t.name, outcome).Inc()
-		g.m.AttemptDuration.WithLabelValues(t.name, outcome).Observe(time.Since(begin).Seconds())
+		g.m.AttemptDuration.WithLabelValues(t.name, outcome).Observe(took.Seconds())
 		span.SetAttributes(attribute.String("gateway.outcome", outcome))
-		if err != nil {
+		if err == nil {
+			t.latency.Observe(stream, took)
+		} else {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, outcome)
 		}

@@ -112,6 +112,9 @@ Everything lives in one YAML file. See [`config.example.yaml`](config.example.ya
 routes:
   smart:
     targets: [anthropic/claude-sonnet-5-5, openai/<model>, ollama/llama3.2]
+  fast:
+    targets: [openai/<model>, anthropic/claude-haiku-5-5]
+    strategy: least_latency   # or priority (default), weighted with weights: [3, 1]
 
 teams:
   - id: search
@@ -156,6 +159,8 @@ A revoked key or changed limit applies on the next request at the replica that h
 **Streaming failover has a deadline: the first byte.** The gateway waits for an upstream's first chunk, bounded by `first_token`, before committing to that target. Until then it can fail over. After that, the response belongs to that target, and a failure can only be reported in-band as an SSE error event.
 
 **Retries are budgeted.** If 30% of requests fail and each is retried twice, an outage multiplies load on the providers that are still healthy. The retry budget caps sustained retries at about 20% of traffic. The first move from a failed target to a different one is free: charging it made load tests fail 10% of requests at 30% primary errors although the fallback was healthy. That free move bounds upstream load at 2x before a breaker opens; retries of the same target and any third attempt are charged. Moving to a different target happens immediately; retrying the same target waits a full-jitter backoff.
+
+**Strategies pick the first target; the chain stays the fallback.** `weighted` splits traffic by weight and `least_latency` starts on the target with the lowest moving average of recent latency (time to first token for streams). Either way the rest of the chain follows in configured order, so failover works the same under every strategy. A target with no recent sample is explored by one request, so a target that was slow once is measured again rather than avoided forever.
 
 **Circuit breakers per target.** A target whose failure rate crosses a threshold is skipped for `open_duration`. Requests then fail over immediately instead of each waiting for a timeout. Half-open probes decide when to trust the target again. The failure rate is measured over a sliding window of 10 buckets, so it never restarts from a handful of samples at a window boundary; a run of `consecutive_failures` opens the breaker at once, because a rate over 30 seconds takes seconds to notice that a target went from flaky to down.
 

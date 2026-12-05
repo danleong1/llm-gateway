@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"slices"
@@ -50,6 +51,7 @@ type Gateway struct {
 	// store and Redis, the replica is not ready before then.
 	reconciled atomic.Bool
 	retries    *router.RetryBudget
+	intN       func(n int) int // random in [0, n), for weighted routes
 	m          *telemetry.Metrics
 	tracer     trace.Tracer
 	log        *slog.Logger
@@ -99,6 +101,7 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		rdb:     opts.Redis,
 		store:   opts.Store,
 		retries: router.NewRetryBudget(cfg.Retry.BudgetRatio, cfg.Retry.BudgetBurst),
+		intN:    rand.IntN,
 		m:       opts.Metrics,
 		tracer:  otel.Tracer("llm-gateway"),
 		log:     opts.Logger,
@@ -124,7 +127,7 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 	// stay bounded by config; their state shows in metrics before the first request.
 	for _, name := range cfg.Targets() {
 		prov, model, _ := config.SplitTarget(name)
-		g.targets[name] = target{name: name, provider: ps[prov], model: model, breaker: g.newBreaker(name)}
+		g.targets[name] = target{name: name, provider: ps[prov], model: model, breaker: g.newBreaker(name), latency: router.NewLatency()}
 	}
 	return g, nil
 }
@@ -227,6 +230,7 @@ type target struct {
 	provider providers.Provider
 	model    string
 	breaker  *router.Breaker
+	latency  *router.Latency
 }
 
 // newBreaker returns a circuit breaker for a target, reporting its state in
@@ -240,23 +244,32 @@ func (g *Gateway) newBreaker(name string) *router.Breaker {
 	})
 }
 
-// resolve maps the client's model to targets: a logical route ("smart") gives
-// its configured chain; "provider/model" addresses one target directly, and
-// only if config allows it (config.Targets).
-func (g *Gateway) resolve(model string) ([]target, error) {
+// route is what a model name resolves to: its targets in configured order and
+// how a request picks the first one (see attemptPlan).
+type route struct {
+	targets  []target
+	strategy string
+	weights  []int
+}
+
+// resolve maps the client's model to a route: a logical route ("smart") gives
+// its configured chain and strategy; "provider/model" addresses one target
+// directly, and only if config allows it (config.Targets).
+func (g *Gateway) resolve(model string) (route, error) {
+	rt := route{strategy: config.Priority}
 	names := []string{model}
 	if r, ok := g.cfg.Routes[model]; ok {
-		names = r.Targets
+		names, rt.strategy, rt.weights = r.Targets, r.Strategy, r.Weights
 	}
-	out := make([]target, 0, len(names))
+	rt.targets = make([]target, 0, len(names))
 	for _, n := range names {
 		t, ok := g.targets[n]
 		if !ok {
-			return nil, fmt.Errorf("unknown model %q", model)
+			return route{}, fmt.Errorf("unknown model %q", model)
 		}
-		out = append(out, t)
+		rt.targets = append(rt.targets, t)
 	}
-	return out, nil
+	return rt, nil
 }
 
 // serveModels lists the models the caller's key may use: every model resolve
