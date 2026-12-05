@@ -30,6 +30,6 @@ groups:
         annotations: { summary: "Circuit for {{ $labels.target }} has been open for 2m" }
 
       - alert: TeamBudgetNearlySpent
-        expr: gateway_budget_used_ratio > 0.9
+        expr: max by (team) (gateway_budget_used_ratio) > 0.9
         labels: { severity: info }
         annotations: { summary: "Team {{ $labels.team }} has used over 90% of its monthly budget" }
