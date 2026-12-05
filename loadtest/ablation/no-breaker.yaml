@@ -1,7 +1,8 @@
 # Ablation config for loadtest/failover.js: the gateway with its circuit breaker
-# effectively disabled (it can never reach min_requests), so the retry budget
-# alone limits retries. Run on the host next to the compose stack (see
-# loadtest/README.md); upstreams are the two mocks only.
+# effectively disabled (it can never reach min_requests or
+# consecutive_failures), so the retry budget alone limits retries. Run on the
+# host next to the compose stack (see loadtest/README.md); upstreams are the
+# two mocks only.
 listen: ":8082"
 
 providers:
@@ -43,6 +44,7 @@ retry:
 circuit_breaker:
   window: 30s
   min_requests: 1000000000 # never trips
+  consecutive_failures: 1000000000
   failure_rate: 0.5
   open_duration: 15s
   half_open_probes: 2

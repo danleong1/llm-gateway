@@ -14,7 +14,10 @@ Which target each attempt goes to is decided by `attemptPlan` in `internal/gatew
 
 States: `Closed` → `Open` → `HalfOpen` → `Closed` (or back to `Open`).
 
-- **Closed → Open** when, within `window`, at least `min_requests` outcomes were recorded and the failure share reaches `failure_rate`. The window resets once it has elapsed.
+- **Closed → Open** when either:
+  - over the last `window`, at least `min_requests` outcomes were recorded and the failure share reaches `failure_rate`. The window is a ring of 10 buckets of `window/10` each and slides one bucket at a time, so outcomes age out continuously and the share never restarts from a handful of samples at a window boundary; or
+  - the last `consecutive_failures` outcomes (default 20) all failed. A share over 30s lags a step change: after 20s at 30% errors a hard-down target needs ~8s of failures to pull the share to 50%. A run of failures catches that within milliseconds at load, and at a 30% error rate a run of 20 has odds of about 1 in 10¹⁰ per outcome.
+- **Closing clears the window.** Old failures from before the trip would otherwise reopen it.
 - **Open → HalfOpen** on the first `Allow` after `open_duration`.
 - **HalfOpen** lets `half_open_probes` requests through. All succeed → `Closed`. Any failure → `Open` again.
 - A `Record` that arrives while `Open` (a slow request started before the trip) is ignored.
@@ -45,7 +48,10 @@ States: `Closed` → `Open` → `HalfOpen` → `Closed` (or back to `Open`).
 
 - `TestBreakerOpensOnFailureRate`: stays closed below `min_requests`, opens at the threshold, allows exactly `half_open_probes`, closes on success, reports `Open, HalfOpen, Closed`.
 - `TestBreakerFailedProbeReopens`
-- `TestBreakerWindowResets`
+- `TestBreakerOldFailuresAgeOut`, `TestBreakerWindowSlidesBucketByBucket`
+- `TestBreakerOpensOnConsecutiveFailures`: a success resets the run.
+- `TestBreakerTripsSoonAfterMidWindowOutage`: with default config, a target that hard-fails after 20s at 30% errors opens within 20 failures (the tumbling window needed 160).
+- `TestBreakerNoFalseTripAtSteadyErrorRate`: 30% errors in runs of 6 for 2 minutes never open the breaker (the tumbling window tripped on the first 10 outcomes after its reset).
 - `TestRetryBudget`
 - `TestBackoffBounds`
 

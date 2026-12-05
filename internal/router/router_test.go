@@ -13,7 +13,7 @@ func (c *clock) now() time.Time          { return c.t }
 func (c *clock) advance(d time.Duration) { c.t = c.t.Add(d) }
 func newClock() *clock                   { return &clock{t: time.Unix(1_700_000_000, 0)} }
 func cfg() config.CircuitBreaker {
-	return config.CircuitBreaker{Window: 30 * time.Second, MinRequests: 4, FailureRate: 0.5, OpenDuration: 10 * time.Second, HalfOpenProbes: 2}
+	return config.CircuitBreaker{Window: 30 * time.Second, MinRequests: 4, FailureRate: 0.5, ConsecutiveFailures: 100, OpenDuration: 10 * time.Second, HalfOpenProbes: 2}
 }
 
 func TestBreakerOpensOnFailureRate(t *testing.T) {
@@ -74,7 +74,7 @@ func TestBreakerFailedProbeReopens(t *testing.T) {
 	}
 }
 
-func TestBreakerWindowResets(t *testing.T) {
+func TestBreakerOldFailuresAgeOut(t *testing.T) {
 	c := newClock()
 	b := NewBreaker(cfg(), nil)
 	b.now = c.now
@@ -82,11 +82,111 @@ func TestBreakerWindowResets(t *testing.T) {
 		b.Allow()
 		b.Record(false)
 	}
-	c.advance(31 * time.Second) // old failures age out
+	c.advance(31 * time.Second)
 	b.Allow()
 	b.Record(false)
 	if b.State() != Closed {
-		t.Fatal("failures from an expired window should not count")
+		t.Fatal("failures older than the window should not count")
+	}
+}
+
+// The window slides one 3s bucket at a time: one failure recorded in each of
+// the 10 buckets leaves the window bucket by bucket, oldest first.
+func TestBreakerWindowSlidesBucketByBucket(t *testing.T) {
+	c := newClock()
+	conf := cfg()
+	conf.MinRequests = 100
+	b := NewBreaker(conf, nil)
+	b.now = c.now
+	start := c.t
+	for range 10 {
+		b.Allow()
+		b.Record(false)
+		c.advance(3 * time.Second)
+	}
+	for aged := range 11 {
+		now := start.Add(27*time.Second + time.Duration(aged)*3*time.Second)
+		if total, failures := b.window(now); total != 10-aged || failures != 10-aged {
+			t.Fatalf("%v after the first failure: window has %d outcomes, %d failures; want %d of each", now.Sub(start), total, failures, 10-aged)
+		}
+	}
+}
+
+func TestBreakerOpensOnConsecutiveFailures(t *testing.T) {
+	c := newClock()
+	conf := cfg()
+	conf.MinRequests, conf.ConsecutiveFailures = 1000, 3
+	b := NewBreaker(conf, nil)
+	b.now = c.now
+	for _, ok := range []bool{false, false, true, false, false} {
+		b.Allow()
+		b.Record(ok)
+	}
+	if b.State() != Closed {
+		t.Fatal("a success should reset the run of failures")
+	}
+	b.Allow()
+	b.Record(false)
+	if b.State() != Open {
+		t.Fatal("3 failures in a row should open the breaker")
+	}
+}
+
+func defaultBreakerConfig(t *testing.T) config.CircuitBreaker {
+	t.Helper()
+	c, err := config.Parse([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.CircuitBreaker
+}
+
+// A target that hard-fails after 20s of 30% errors trips within a bounded
+// number of failures, wherever in the window the outage starts.
+func TestBreakerTripsSoonAfterMidWindowOutage(t *testing.T) {
+	c := newClock()
+	b := NewBreaker(defaultBreakerConfig(t), nil)
+	b.now = c.now
+	for i := range 400 {
+		b.Allow()
+		b.Record(i%10 >= 3)
+		c.advance(50 * time.Millisecond)
+	}
+	if b.State() != Closed {
+		t.Fatal("30% errors should not open the breaker")
+	}
+	failures := 0
+	for b.State() == Closed && failures < 1000 {
+		b.Allow()
+		b.Record(false)
+		failures++
+		c.advance(50 * time.Millisecond)
+	}
+	if failures > 20 {
+		t.Errorf("breaker opened after %d failures of a hard-down target, want at most 20", failures)
+	}
+}
+
+// At a steady 30% error rate the breaker never judges a target on only the few
+// outcomes after a window boundary, even when failures arrive in runs.
+func TestBreakerNoFalseTripAtSteadyErrorRate(t *testing.T) {
+	c := newClock()
+	b := NewBreaker(defaultBreakerConfig(t), nil)
+	b.now = c.now
+	for range 25 {
+		b.Allow()
+		b.Record(true)
+		c.advance(50 * time.Millisecond)
+	}
+	// Blocks of 14 successes then 6 failures, phased so that a run of failures
+	// starts just after the first 30s.
+	for k := range 2400 {
+		b.Allow()
+		b.Record((k+18)%20 < 14)
+		if b.State() != Closed {
+			t.Fatalf("breaker opened at a steady 30%% error rate after %v", time.Duration(k+26)*50*time.Millisecond)
+		}
+		c.advance(50 * time.Millisecond)
 	}
 }
 

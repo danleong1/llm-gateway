@@ -157,7 +157,7 @@ A revoked key or changed limit applies on the next request at the replica that h
 
 **Retries are budgeted.** If 30% of requests fail and each is retried twice, an outage multiplies load on the providers that are still healthy. The retry budget caps sustained retries at about 20% of traffic. Moving to a different target happens immediately; retrying the same target waits a full-jitter backoff.
 
-**Circuit breakers per target.** A target whose failure rate crosses a threshold is skipped for `open_duration`. Requests then fail over immediately instead of each waiting for a timeout. Half-open probes decide when to trust the target again.
+**Circuit breakers per target.** A target whose failure rate crosses a threshold is skipped for `open_duration`. Requests then fail over immediately instead of each waiting for a timeout. Half-open probes decide when to trust the target again. The failure rate is measured over a sliding window of 10 buckets, so it never restarts from a handful of samples at a window boundary; a run of `consecutive_failures` opens the breaker at once, because a rate over 30 seconds takes seconds to notice that a target went from flaky to down.
 
 **The ledger never slows a request.** Each request queues one usage row on a bounded channel, and a background writer inserts batches with `COPY`. If Postgres stalls the queue fills and rows are dropped and counted rather than delaying responses. Redis stays the admission-time copy of budget spend; a periodic reconcile raises it to the ledger's sum after Redis loses data, and never lowers it, since the ledger trails Redis by the rows still queued.
 

@@ -22,7 +22,7 @@ func TestDefaults(t *testing.T) {
 	if want := (Retry{MaxAttempts: 3, BackoffBase: 100 * time.Millisecond, BackoffMax: 2 * time.Second, BudgetRatio: 0.2, BudgetBurst: 10}); c.Retry != want {
 		t.Errorf("retry = %+v, want %+v", c.Retry, want)
 	}
-	if want := (CircuitBreaker{Window: 30 * time.Second, MinRequests: 10, FailureRate: 0.5, OpenDuration: 15 * time.Second, HalfOpenProbes: 2}); c.CircuitBreaker != want {
+	if want := (CircuitBreaker{Window: 30 * time.Second, MinRequests: 10, FailureRate: 0.5, ConsecutiveFailures: 20, OpenDuration: 15 * time.Second, HalfOpenProbes: 2}); c.CircuitBreaker != want {
 		t.Errorf("circuit_breaker = %+v, want %+v", c.CircuitBreaker, want)
 	}
 	// 3 attempts × 120s + 2 backoffs × 2s + a 30s client write, plus a minute.
@@ -96,6 +96,7 @@ func TestValidationErrors(t *testing.T) {
 		{"ledger batch above its queue", `postgres: {ledger_queue: 10, ledger_batch: 11}`, "ledger_queue >= ledger_batch"},
 		{"negative ledger flush interval", `postgres: {ledger_flush_interval: -1s}`, "ledger_flush_interval"},
 		{"negative reconcile interval", `postgres: {reconcile_interval: -1s}`, "reconcile_interval"},
+		{"negative consecutive failures", `circuit_breaker: {consecutive_failures: -1}`, "consecutive_failures"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))

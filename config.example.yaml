@@ -63,9 +63,10 @@ retry:
   budget_burst: 10
 
 circuit_breaker:
-  window: 30s
+  window: 30s # sliding, in 10 buckets
   min_requests: 10
   failure_rate: 0.5
+  consecutive_failures: 20 # opens at once on a run of failures, whatever the window holds
   open_duration: 15s
   half_open_probes: 2
 

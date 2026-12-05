@@ -43,11 +43,12 @@ type Retry struct {
 }
 
 type CircuitBreaker struct {
-	Window         time.Duration `yaml:"window"`
-	MinRequests    int           `yaml:"min_requests"`
-	FailureRate    float64       `yaml:"failure_rate"`
-	OpenDuration   time.Duration `yaml:"open_duration"`
-	HalfOpenProbes int           `yaml:"half_open_probes"`
+	Window              time.Duration `yaml:"window"` // sliding, in 10 buckets
+	MinRequests         int           `yaml:"min_requests"`
+	FailureRate         float64       `yaml:"failure_rate"`
+	ConsecutiveFailures int           `yaml:"consecutive_failures"` // trips at once, whatever the window holds
+	OpenDuration        time.Duration `yaml:"open_duration"`
+	HalfOpenProbes      int           `yaml:"half_open_probes"`
 }
 
 type Redis struct {
@@ -186,6 +187,7 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.CircuitBreaker.Window, 30*time.Second)
 	setDefault(&c.CircuitBreaker.MinRequests, 10)
 	setDefault(&c.CircuitBreaker.FailureRate, 0.5)
+	setDefault(&c.CircuitBreaker.ConsecutiveFailures, 20)
 	setDefault(&c.CircuitBreaker.OpenDuration, 15*time.Second)
 	setDefault(&c.CircuitBreaker.HalfOpenProbes, 2)
 	if c.Timeouts.Connect == 0 {
@@ -238,6 +240,9 @@ func (c *Config) validate() error {
 	}
 	if c.Redis.FailureMode != "fail_open" && c.Redis.FailureMode != "fail_closed" {
 		return fmt.Errorf("redis.failure_mode must be fail_open or fail_closed")
+	}
+	if c.CircuitBreaker.ConsecutiveFailures < 0 {
+		return fmt.Errorf("circuit_breaker.consecutive_failures must be positive")
 	}
 	if c.Budget.HoldTTL <= c.MaxRequestDuration() {
 		return fmt.Errorf("budget.hold_ttl %s must exceed the longest a request can run (%s)", c.Budget.HoldTTL, c.MaxRequestDuration())
