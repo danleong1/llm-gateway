@@ -17,6 +17,10 @@ providers:
     type: openai # cmd/mock-provider, with runtime fault injection
     base_url: http://localhost:9000/v1
 
+redis:
+  addr: localhost:6380 # the compose stack maps Redis to 6380 to avoid clashing with other local Redis
+  failure_mode: fail_open # or fail_closed
+
 # Logical model names clients can request, each an ordered fallback chain.
 routes:
   local:
@@ -38,11 +42,16 @@ timeouts:
 #   support: gw-dev-support
 teams:
   - id: search
+    rpm: 60
+    tpm: 100000
     keys:
       - id: search-dev
         hash: sha256:829df1c39793d96d04efadadb3f402bc1760ef3da04b55f80563b9f4eef26249
   - id: support
+    rpm: 30
+    tpm: 20000
     keys:
       - id: support-dev
         hash: sha256:3be07b23ca32d803c7ed0b049677a27b72208d042d0e6fa938b57ed894542140
+        rpm: 10
         models: [local, demo]

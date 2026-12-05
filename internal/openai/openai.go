@@ -94,6 +94,17 @@ func (r *Request) MaxOutputTokens() int {
 	return 0
 }
 
+// EstimatePromptTokens approximates the prompt size before calling a provider,
+// at roughly four characters per token plus per-message overhead. Exact counts
+// differ per tokenizer; the estimate is reconciled with real usage afterwards.
+func (r *Request) EstimatePromptTokens() int {
+	n := 3
+	for _, m := range r.Messages {
+		n += 4 + len(m.Text())/4
+	}
+	return n
+}
+
 // WantsUsage reports whether a streaming client asked for the final usage chunk.
 func (r *Request) WantsUsage() bool {
 	return r.StreamOptions != nil && r.StreamOptions.IncludeUsage

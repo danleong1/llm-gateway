@@ -18,11 +18,21 @@ type Config struct {
 	Defaults  Defaults                  `yaml:"defaults"`
 	Timeouts  Timeouts                  `yaml:"timeouts"`
 	Teams     []Team                    `yaml:"teams"`
+	Redis     Redis                     `yaml:"redis"`
 }
 
-// Team owns API keys and, later, shares limits and a budget across them.
+type Redis struct {
+	Addr string `yaml:"addr"` // empty disables rate limiting and budgets
+	// FailureMode decides what happens when Redis is unreachable:
+	// "fail_open" lets requests through unmetered, "fail_closed" rejects them.
+	FailureMode string `yaml:"failure_mode"`
+}
+
+// Team owns API keys. Its limits are shared by all of its keys.
 type Team struct {
 	ID   string `yaml:"id"`
+	RPM  int    `yaml:"rpm"` // requests per minute; 0 = unlimited
+	TPM  int    `yaml:"tpm"` // tokens per minute; 0 = unlimited
 	Keys []Key  `yaml:"keys"`
 }
 
@@ -30,6 +40,8 @@ type Team struct {
 type Key struct {
 	ID     string   `yaml:"id"`
 	Hash   string   `yaml:"hash"`
+	RPM    int      `yaml:"rpm"`
+	TPM    int      `yaml:"tpm"`
 	Models []string `yaml:"models"` // allowlist of model names; empty = all
 }
 
@@ -90,6 +102,9 @@ func (c *Config) applyDefaults() {
 	if c.Listen == "" {
 		c.Listen = ":8080"
 	}
+	if c.Redis.FailureMode == "" {
+		c.Redis.FailureMode = "fail_open"
+	}
 	if c.Defaults.MaxTokens == 0 {
 		c.Defaults.MaxTokens = 1024
 	}
@@ -112,6 +127,9 @@ func (c *Config) validate() error {
 		if p.BaseURL == "" {
 			return fmt.Errorf("provider %q: base_url is required", name)
 		}
+	}
+	if c.Redis.FailureMode != "fail_open" && c.Redis.FailureMode != "fail_closed" {
+		return fmt.Errorf("redis.failure_mode must be fail_open or fail_closed")
 	}
 	seen := map[string]bool{}
 	for _, t := range c.Teams {
