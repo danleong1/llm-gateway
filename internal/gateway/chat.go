@@ -8,8 +8,9 @@ import (
 )
 
 // serveChat runs one request through the pipeline:
-// authenticate → parse → authorize model → resolve targets → admit (rate limits)
-// → forward to a provider → settle (reconcile estimates with real usage).
+// authenticate → parse → authorize model → resolve targets → admit (rate limits,
+// budget hold) → forward to a provider → settle (reconcile estimates with real
+// usage and cost).
 func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request) {
 	principal, err := g.auth.Authenticate(r)
 	if err != nil {
@@ -40,7 +41,7 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request) {
 	if maxOut <= 0 {
 		maxOut = g.cfg.Defaults.MaxTokens
 	}
-	adm := &admission{principal: principal, estPrompt: req.EstimatePromptTokens(), estOutput: maxOut}
+	adm := &admission{principal: principal, targets: targets, estPrompt: req.EstimatePromptTokens(), estOutput: maxOut}
 	if !g.admit(r.Context(), w, adm) {
 		return
 	}

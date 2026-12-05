@@ -36,6 +36,12 @@ timeouts:
   first_token: 30s # generous: Ollama may need to load the model on first use
   total: 120s
 
+# USD per 1M tokens, keyed by provider/model. Unlisted targets (e.g. local
+# Ollama models) cost nothing. Prices are illustrative; check current rates.
+pricing:
+  mock/mock-large: { input: 3.00, output: 15.00 }
+  anthropic/claude-haiku-5-5: { input: 1.00, output: 5.00 }
+
 # Teams and their virtual API keys. Only SHA-256 hashes are stored; create keys
 # with `go run ./cmd/gwctl genkey`. The two keys below are local-dev only:
 #   search:  gw-dev-search
@@ -44,6 +50,8 @@ teams:
   - id: search
     rpm: 60
     tpm: 100000
+    monthly_budget_usd: 1.00
+    soft_limit_pct: 80
     keys:
       - id: search-dev
         hash: sha256:829df1c39793d96d04efadadb3f402bc1760ef3da04b55f80563b9f4eef26249

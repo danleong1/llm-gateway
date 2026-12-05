@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/danleong1/llm-gateway/internal/auth"
+	"github.com/danleong1/llm-gateway/internal/budget"
 	"github.com/danleong1/llm-gateway/internal/openai"
 	"github.com/danleong1/llm-gateway/internal/ratelimit"
 )
@@ -18,9 +19,11 @@ import (
 // can be reconciled with real usage afterwards.
 type admission struct {
 	principal *auth.Principal
+	targets   []target
 	estPrompt int
 	estOutput int
-	tpm       []ratelimit.Bucket // token buckets charged estTokens(), to reconcile
+	tpm       []ratelimit.Bucket  // token buckets charged estTokens(), to reconcile
+	hold      *budget.Reservation // budget held for this request, to settle
 }
 
 func (a *admission) estTokens() int { return a.estPrompt + a.estOutput }
@@ -46,12 +49,51 @@ func rateBuckets(p *auth.Principal, tokens int) (all, tpm []ratelimit.Bucket) {
 	return all, tpm
 }
 
-// admit applies rate limits. It writes the rejection itself and returns false
-// when the request must not proceed.
+// estCostMicros is the worst-case cost of the request: the estimated tokens
+// priced at the most expensive target it might be routed to.
+func (g *Gateway) estCostMicros(a *admission) int64 {
+	var worst int64
+	for _, t := range a.targets {
+		worst = max(worst, g.cfg.Pricing.Micros(t.name, a.estPrompt, a.estOutput))
+	}
+	return worst
+}
+
+// admit applies rate limits, then holds budget. It writes the rejection itself
+// and returns false when the request must not proceed.
 func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, a *admission) bool {
 	if g.limiter == nil {
 		return true
 	}
+	if !g.admitRate(ctx, w, a) {
+		return false
+	}
+	if !g.holdBudget(ctx, w, a) {
+		g.refundTokens(ctx, a, float64(a.estTokens()))
+		return false
+	}
+	return true
+}
+
+func (g *Gateway) holdBudget(ctx context.Context, w http.ResponseWriter, a *admission) bool {
+	team := a.principal.Team
+	hold, st, err := g.budgets.Reserve(ctx, team.ID, team.BudgetMicros(), g.estCostMicros(a))
+	switch {
+	case errors.Is(err, budget.ErrExceeded):
+		openai.WriteError(w, http.StatusPaymentRequired, "budget_exceeded",
+			fmt.Sprintf("team %q has reached its monthly budget of $%.2f", team.ID, team.MonthlyBudgetUSD))
+		return false
+	case err != nil:
+		return g.redisDown(w, "budget store", err)
+	}
+	a.hold = hold
+	if team.SoftLimitPct > 0 && st.Used()*100 >= float64(team.SoftLimitPct) {
+		w.Header().Set("X-Gateway-Budget-Warning", fmt.Sprintf("team %s has used %.0f%% of its monthly budget", team.ID, st.Used()*100))
+	}
+	return true
+}
+
+func (g *Gateway) admitRate(ctx context.Context, w http.ResponseWriter, a *admission) bool {
 	all, tpm := rateBuckets(a.principal, a.estTokens())
 	d, err := g.limiter.Take(ctx, all)
 	switch {
@@ -79,13 +121,28 @@ func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, a *admission
 // after the client may have gone, so it uses a context that is not cancelled
 // with the request.
 func (g *Gateway) settle(reqCtx context.Context, a *admission, res result) {
-	if g.limiter == nil || len(a.tpm) == 0 {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), 2*time.Second)
 	defer cancel()
 	in, out := res.tokens(a.estPrompt)
-	delta := float64(a.estTokens() - (in + out))
+	g.refundTokens(ctx, a, float64(a.estTokens()-(in+out)))
+
+	if a.hold != nil {
+		var cost int64
+		if res.target != nil {
+			cost = g.cfg.Pricing.Micros(res.target.name, in, out)
+		}
+		if err := g.budgets.Settle(ctx, a.hold, cost); err != nil {
+			g.log.Warn("budget settle failed", "team", a.principal.Team.ID, "err", err)
+		}
+	}
+}
+
+// refundTokens returns delta tokens to the request's TPM buckets (negative
+// charges more).
+func (g *Gateway) refundTokens(ctx context.Context, a *admission, delta float64) {
+	if g.limiter == nil || len(a.tpm) == 0 || delta == 0 {
+		return
+	}
 	deltas := make([]float64, len(a.tpm))
 	for i := range deltas {
 		deltas[i] = delta
