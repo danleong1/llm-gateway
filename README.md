@@ -94,6 +94,14 @@ The `demo` route sends traffic to the mock provider first and falls back to Olla
 
 The script makes the mock fail every request. The first few requests show `X-Gateway-Attempts: 2` (the mock failed, Ollama served). Then the mock's circuit breaker opens and requests go straight to Ollama (`attempts: 1`). After the mock recovers and the open period ends, half-open probes close the breaker and traffic returns to the mock. Every step shows up in Grafana and Jaeger.
 
+## Benchmarks
+
+Measured with k6 on one laptop against the compose stack, with a zero-latency mock upstream ([full results and method](docs/BENCHMARKS.md), scripts in [`loadtest/`](loadtest/README.md)):
+
+- **Overhead:** at 100 to 3,000 req/s the gateway adds at most 1.0 ms p50 and 7.6 ms p99 over calling the upstream directly, with 0 errors in 396k requests.
+- **Distributed limits:** 200 concurrent requests split across two replicas against a 25 RPM key admit exactly 25, every run; budgets never overspend.
+- **Failover:** with 30% upstream errors the retry budget caps upstream load at 1.20x; with the primary down the circuit breaker keeps 99.96% success.
+
 ## Configuration
 
 Everything lives in one YAML file. See [`config.example.yaml`](config.example.yaml) for local runs and [`deploy/gateway.yaml`](deploy/gateway.yaml) for the compose stack.
@@ -160,7 +168,7 @@ Contributing: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for setup and workflo
 - [x] Monthly budgets with reserve/settle
 - [x] Fallback chains, retry budget, circuit breakers, first-token timeout
 - [x] Prometheus, OpenTelemetry, Grafana, SLO alerts
-- [ ] Load-test results (k6) and gateway overhead benchmarks
+- [x] Load-test results (k6) and gateway overhead benchmarks
 - [ ] Postgres usage ledger and admin API for teams and keys
 - [x] Tool calling through the Anthropic adapter
 - [x] Release budget holds orphaned by a crashed replica
