@@ -74,30 +74,49 @@ end
 return {#expired, released}
 `
 
+// reconcileSrc raises spent to the ledger's sum and never lowers it: spend
+// Redis has recorded but the ledger has not yet written must not be lost.
+const reconcileSrc = `
+-- KEYS[1] budget hash; ARGV: ledger_spent, ttl_seconds
+local ledger = tonumber(ARGV[1])
+local spent = tonumber(redis.call('HGET', KEYS[1], 'spent') or '0')
+if ledger > spent then
+  redis.call('HSET', KEYS[1], 'spent', ledger)
+  redis.call('EXPIRE', KEYS[1], ARGV[2])
+  return {spent, ledger}
+end
+return {spent, spent}
+`
+
 // sweepBatch bounds how long one sweep script blocks Redis; any remaining
 // expired holds are released by the next sweep.
 const sweepBatch = 1000
 
+// monthTTL keeps a month's totals a little past month end.
+const monthTTL = 40 * 24 * 60 * 60
+
 // Monthly keeps one budget hash per team per calendar month (UTC).
 type Monthly struct {
-	rdb     redis.Scripter
-	reserve *redis.Script
-	settle  *redis.Script
-	sweep   *redis.Script
-	holdTTL time.Duration
-	now     func() time.Time
+	rdb       redis.Scripter
+	reserve   *redis.Script
+	settle    *redis.Script
+	sweep     *redis.Script
+	reconcile *redis.Script
+	holdTTL   time.Duration
+	now       func() time.Time
 }
 
 // NewMonthly returns budgets whose holds expire holdTTL after Reserve unless
 // settled first. holdTTL must exceed the longest a request can run.
 func NewMonthly(rdb redis.Scripter, holdTTL time.Duration) *Monthly {
 	return &Monthly{
-		rdb:     rdb,
-		reserve: redis.NewScript(reserveSrc),
-		settle:  redis.NewScript(settleSrc),
-		sweep:   redis.NewScript(sweepSrc),
-		holdTTL: holdTTL,
-		now:     time.Now,
+		rdb:       rdb,
+		reserve:   redis.NewScript(reserveSrc),
+		settle:    redis.NewScript(settleSrc),
+		sweep:     redis.NewScript(sweepSrc),
+		reconcile: redis.NewScript(reconcileSrc),
+		holdTTL:   holdTTL,
+		now:       time.Now,
 	}
 }
 
@@ -132,8 +151,7 @@ func keys(team string, t time.Time) []string {
 // still tracked. It returns ErrExceeded when the hold does not fit.
 func (m *Monthly) Reserve(ctx context.Context, team, holdID string, limit, est int64) (*Reservation, State, error) {
 	ks := keys(team, m.now())
-	const ttl = 40 * 24 * 60 * 60 // keep a month's totals a little past month end
-	res, err := m.reserve.Run(ctx, m.rdb, ks, limit, est, ttl, holdID, m.holdTTL.Milliseconds()).Int64Slice()
+	res, err := m.reserve.Run(ctx, m.rdb, ks, limit, est, monthTTL, holdID, m.holdTTL.Milliseconds()).Int64Slice()
 	if err != nil {
 		return nil, State{}, err
 	}
@@ -171,4 +189,22 @@ func (m *Monthly) Sweep(ctx context.Context, team string) (Swept, error) {
 		swept.Micros += res[1]
 	}
 	return swept, nil
+}
+
+// Reconciled is a team's month spend in Redis before and after Reconcile.
+type Reconciled struct {
+	Before, After int64
+}
+
+// Reconcile raises the team's spent for the month containing month to
+// ledgerSpent, the ledger's sum for that month, if Redis has less: Redis lost
+// spend (a restart without persistence, an expired key) that the ledger kept.
+// It never lowers spent, because the ledger lags Redis by the rows still
+// queued for it.
+func (m *Monthly) Reconcile(ctx context.Context, team string, month time.Time, ledgerSpent int64) (Reconciled, error) {
+	res, err := m.reconcile.Run(ctx, m.rdb, keys(team, month)[:1], ledgerSpent, monthTTL).Int64Slice()
+	if err != nil {
+		return Reconciled{}, err
+	}
+	return Reconciled{Before: res[0], After: res[1]}, nil
 }

@@ -76,6 +76,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | Does the hold fit the budget? | `budget.Monthly.Reserve` |
 | Release the hold and record spend | `budget.Monthly.Settle`, called only from `settle` |
 | Release holds whose request never settled | `budget.Monthly.Sweep`, called only from `Gateway.SweepHolds` |
+| Restore budget spend Redis lost (raise to the ledger sum, never lower) | `budget.Monthly.Reconcile`, called only from `Gateway.reconcileBudgets` |
 | How long a hold lives (default and floor) | `config.Config.MaxRequestDuration` |
 | Tokens and micro-dollars to charge | `result.tokens`, `pricing.Table.Micros` |
 | What happens when Redis is down during admission | `redisDown` |

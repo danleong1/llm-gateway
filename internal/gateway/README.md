@@ -11,8 +11,9 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
 | `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
-| `holds.go` | `SweepHolds`, the periodic release of expired budget holds |
+| `holds.go` | `SweepHolds`, the periodic release of expired budget holds; `runEvery` |
 | `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger` |
+| `reconcile.go` | `ReconcileBudgets`, `reconcileBudgets`: raise Redis budget spend to the ledger sum |
 
 ## Admission invariants
 
@@ -88,6 +89,10 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 - `TestLedgerRecordsEveryOutcome`: one row per authenticated request with its status, attempts, serving target, tokens, cost and TTFT, for success, stream, failover, all-failed, 429, 402 and 404; none for a 401.
 - `TestFullLedgerQueueNeverDelaysResponses`: with the queue full and no writer, responses are unaffected and overflow is counted.
+
+`reconcile_test.go` (store harness):
+
+- `TestReconcileRestoresSpendAndNeverLowersIt`: after Redis loses the month, a pass restores the ledger total (`gateway_budget_spend_restored_total`, negative drift) and the budget rejects again; once the ledger catches up the next pass raises to it; spend above the ledger is never lowered.
 
 `redis_test.go` (miniredis closed mid-test):
 

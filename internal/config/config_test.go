@@ -29,7 +29,7 @@ func TestDefaults(t *testing.T) {
 	if want := (Budget{HoldTTL: 7*time.Minute + 34*time.Second, SweepInterval: 30 * time.Second}); c.Budget != want {
 		t.Errorf("budget = %+v, want %+v", c.Budget, want)
 	}
-	if want := (Postgres{URLEnv: "DATABASE_URL", KeyCacheTTL: 30 * time.Second, LedgerQueue: 10_000, LedgerBatch: 500, LedgerFlushInterval: time.Second}); c.Store != "config" || c.Postgres != want {
+	if want := (Postgres{URLEnv: "DATABASE_URL", KeyCacheTTL: 30 * time.Second, LedgerQueue: 10_000, LedgerBatch: 500, LedgerFlushInterval: time.Second, ReconcileInterval: 5 * time.Minute}); c.Store != "config" || c.Postgres != want {
 		t.Errorf("store = %q, postgres = %+v, want config and %+v", c.Store, c.Postgres, want)
 	}
 }
@@ -95,6 +95,7 @@ func TestValidationErrors(t *testing.T) {
 		{"key cache longer than the revocation bound", `postgres: {key_cache_ttl: 61s}`, "key_cache_ttl"},
 		{"ledger batch above its queue", `postgres: {ledger_queue: 10, ledger_batch: 11}`, "ledger_queue >= ledger_batch"},
 		{"negative ledger flush interval", `postgres: {ledger_flush_interval: -1s}`, "ledger_flush_interval"},
+		{"negative reconcile interval", `postgres: {reconcile_interval: -1s}`, "reconcile_interval"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))

@@ -12,14 +12,19 @@ func (g *Gateway) SweepHolds(ctx context.Context) {
 	if g.budgets == nil {
 		return
 	}
-	tick := time.NewTicker(g.cfg.Budget.SweepInterval)
+	runEvery(ctx, g.cfg.Budget.SweepInterval, g.sweepHolds)
+}
+
+// runEvery calls fn every interval until ctx is cancelled.
+func runEvery(ctx context.Context, interval time.Duration, fn func(context.Context)) {
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			g.sweepHolds(ctx)
+			fn(ctx)
 		}
 	}
 }

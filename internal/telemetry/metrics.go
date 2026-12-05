@@ -31,6 +31,8 @@ type Metrics struct {
 	BudgetRejected  *prometheus.CounterVec   // team
 	BudgetUsed      *prometheus.GaugeVec     // team
 	HoldsSwept      *prometheus.CounterVec   // team
+	BudgetDrift     *prometheus.GaugeVec     // team
+	BudgetRestored  *prometheus.CounterVec   // team
 	CircuitState    *prometheus.GaugeVec     // target
 	RedisErrors     *prometheus.CounterVec   // op
 	StoreErrors     *prometheus.CounterVec   // op
@@ -61,6 +63,8 @@ func NewMetrics() *Metrics {
 		BudgetRejected:  f.counter("gateway_budget_rejections_total", "Requests rejected by the monthly budget.", "team"),
 		BudgetUsed:      f.gauge("gateway_budget_used_ratio", "Share of the monthly budget spent or reserved, as of the last request.", "team"),
 		HoldsSwept:      f.counter("gateway_budget_holds_swept_total", "Expired budget holds released because their request never settled.", "team"),
+		BudgetDrift:     f.gauge("gateway_budget_ledger_drift_usd", "This month's spend in Redis minus the usage ledger's sum, at the last reconciliation. Positive: rows not yet written; negative: Redis lost spend.", "team"),
+		BudgetRestored:  f.counter("gateway_budget_spend_restored_total", "Reconciliations that raised Redis spend to the usage ledger's sum.", "team"),
 		CircuitState:    f.gauge("gateway_circuit_state", "Circuit breaker state: 0 closed, 1 open, 2 half-open.", "target"),
 		RedisErrors:     f.counter("gateway_redis_errors_total", "Redis failures, handled by the configured failure mode.", "op"),
 		StoreErrors:     f.counter("gateway_store_errors_total", "Postgres failures outside the admin API and the ledger writer.", "op"),

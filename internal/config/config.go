@@ -71,6 +71,8 @@ type Postgres struct {
 	LedgerQueue         int           `yaml:"ledger_queue"`          // usage rows waiting to be written; more are dropped
 	LedgerBatch         int           `yaml:"ledger_batch"`          // rows per insert
 	LedgerFlushInterval time.Duration `yaml:"ledger_flush_interval"` // longest a row waits for a partial batch
+
+	ReconcileInterval time.Duration `yaml:"reconcile_interval"` // how often Redis budget spend is checked against the ledger
 }
 
 // MaxKeyCacheTTL bounds key_cache_ttl, and so how long a revoked key can
@@ -204,6 +206,7 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.Postgres.LedgerQueue, 10_000)
 	setDefault(&c.Postgres.LedgerBatch, 500)
 	setDefault(&c.Postgres.LedgerFlushInterval, time.Second)
+	setDefault(&c.Postgres.ReconcileInterval, 5*time.Minute)
 }
 
 // MaxRequestDuration is the longest a request can spend forwarding: every
@@ -250,6 +253,9 @@ func (c *Config) validate() error {
 	}
 	if c.Postgres.LedgerBatch < 0 || c.Postgres.LedgerQueue < c.Postgres.LedgerBatch || c.Postgres.LedgerFlushInterval < 0 {
 		return fmt.Errorf("postgres: ledger_batch, ledger_queue and ledger_flush_interval must be positive, with ledger_queue >= ledger_batch")
+	}
+	if c.Postgres.ReconcileInterval < 0 {
+		return fmt.Errorf("postgres.reconcile_interval must be positive")
 	}
 	seen := map[string]bool{}
 	for _, t := range c.Teams {
