@@ -26,7 +26,7 @@ How a chat request moves through the gateway, which package does what, and which
    - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`, and `setRateLimitHeaders` reports what is left. 429 on rejection.
    - `holdBudget` reserves `estCostMicros` with `budget.Monthly.Reserve`. 402 on rejection, and `admit` refunds the TPM charge.
    - Redis errors in either step go to `redisDown`, which applies `redis.failure_mode`.
-7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`. Per attempt: spend a retry with `RetryBudget.TryRetry` (after the first), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then call `tryComplete` or `tryStream`. A committed attempt returns; otherwise `classify` decides whether to try again.
+7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`. Per attempt: spend a retry with `RetryBudget.TryRetry` if `chargesRetryBudget` says so (not for the first attempt, nor for the first move to a different target), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then call `tryComplete` or `tryStream`. A committed attempt returns; otherwise `classify` decides whether to try again.
 8. **Settle.** `settle` runs with a context detached from the client (`context.WithoutCancel`, 2s timeout). It takes usage from `result.tokens`, prices it with `pricing.Table.Micros`, refunds or charges the TPM difference with `refundTokens`, and calls `Monthly.Settle` on the hold.
 
 ## Package map
@@ -82,6 +82,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | Tokens and micro-dollars to charge | `result.tokens`, `pricing.Table.Micros` |
 | What happens when Redis is down during admission | `redisDown` |
 | Which target each attempt goes to | `attemptPlan` |
+| Does this attempt spend a retry? (the first move to a different target is free) | `chargesRetryBudget` |
 | May we retry at all? | `router.RetryBudget.TryRetry` |
 | How long to wait before retrying the same target | `router.Backoff` |
 | May this target take traffic now? | `router.Breaker.Allow` |

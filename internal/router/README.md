@@ -27,7 +27,7 @@ States: `Closed` → `Open` → `HalfOpen` → `Closed` (or back to `Open`).
 
 1. **Every `Allow` that returns true gets exactly one `Record`.** Half-open probe slots are counted in `Allow`; a missing `Record` leaves a slot used forever. `forward` records `true` when it abandons an attempt during backoff, because that is not the target's fault.
 2. **`Record(ok)` means "the target did not fail".** Client errors (4xx that are not retryable) and client disconnects record `true`.
-3. **A retry is spent before the attempt and refunded if not sent.** `forward` calls `TryRetry` for every attempt after the first, and `Refund` when the target's breaker then refuses it.
+3. **A retry is spent before the attempt and refunded if not sent.** `forward` calls `TryRetry` for every attempt that `chargesRetryBudget` charges, and `Refund` when the target's breaker then refuses it. The first move from a failed target to a different target is free; a retry of the same target and every attempt after the second are charged. So a healthy fallback serves everything the primary fails, upstream load is at most 2x before a breaker opens, and the budget bounds the rest.
 4. **`OnRequest` runs once per incoming request.** It deposits `budget_ratio` tokens, capped at `budget_burst`.
 5. **Backoff only when retrying the same target.** Moving to a different target is immediate. `Backoff(n, base, max)` returns a uniform random duration in `[0, min(max, base·2^(n-1))]`.
 6. **Breakers are keyed by `provider/model` target name**, one per entry in `config.Targets`, created once by `Gateway.newBreaker` in `gateway.New`.
@@ -38,6 +38,7 @@ States: `Closed` → `Open` → `HalfOpen` → `Closed` (or back to `Open`).
 |---|---|
 | Breaker state machine | `Breaker.Allow`, `Breaker.Record` |
 | Retry admission | `RetryBudget.TryRetry`, `RetryBudget.Refund`, `RetryBudget.OnRequest` |
+| Which attempts spend a retry | `chargesRetryBudget` (gateway) |
 | Backoff delay | `Backoff` |
 | Attempt order | `attemptPlan` (gateway) |
 | Retryable or not | `classify` (gateway), `providers.IsRetryable` |

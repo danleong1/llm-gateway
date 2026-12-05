@@ -170,3 +170,86 @@ func TestAllTargetsFail(t *testing.T) {
 		t.Errorf("attempts = %q, want 3 (a, b, a)", resp.Header.Get("X-Gateway-Attempts"))
 	}
 }
+
+// A retry budget that is nearly empty and a breaker that never trips, so only
+// the budget decides whether a failed attempt may go on.
+const scarceRetries = `
+retry: {backoff_base: 1ms, backoff_max: 2ms, budget_ratio: 0.001, budget_burst: 1}
+circuit_breaker: {min_requests: 1000000, consecutive_failures: 1000000}
+teams: [{id: t, keys: [{id: k, hash: "{{hash}}"}]}]
+`
+
+// failingEvery fails the requests whose sequence number n has n%10 below
+// tenths (3 fails 30% of requests) and passes the rest to h.
+func failingEvery(tenths int64, h http.Handler) http.Handler {
+	var n atomic.Int64
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (n.Add(1)-1)%10 < tenths {
+			failing(503).ServeHTTP(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+func TestFailoverToHealthyTargetIsNotChargedToRetryBudget(t *testing.T) {
+	h := newHarness(t, `
+providers:
+  a: {type: openai, base_url: "{{upstream:a}}"}
+  b: {type: openai, base_url: "{{upstream:b}}"}
+routes: {m: {targets: [a/x, b/y]}}
+`+scarceRetries, map[string]http.Handler{
+		"a": failingEvery(3, okUpstream("from-a")),
+		"b": okUpstream("from-b"),
+	})
+	servedByB := 0
+	for i := range 100 {
+		resp, body := h.post(chatBody)
+		if resp.StatusCode != 200 {
+			t.Fatalf("request %d: %d %s", i, resp.StatusCode, body)
+		}
+		if resp.Header.Get("X-Gateway-Model") == "b/y" {
+			servedByB++
+		}
+	}
+	if servedByB != 30 {
+		t.Errorf("b served %d requests, want the 30 that a failed", servedByB)
+	}
+}
+
+func TestRetryBudgetCapsSameTargetRetries(t *testing.T) {
+	var calls atomic.Int64
+	h := newHarness(t, `
+providers: {a: {type: openai, base_url: "{{upstream:a}}"}}
+routes: {m: {targets: [a/x]}}
+`+scarceRetries, map[string]http.Handler{"a": counting(&calls, failing(503))})
+	for range 10 {
+		if resp, body := h.post(chatBody); resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("%d %s", resp.StatusCode, body)
+		}
+	}
+	// 10 first attempts plus the one retry the burst allows.
+	if calls.Load() != 11 {
+		t.Errorf("upstream called %d times, want 11", calls.Load())
+	}
+}
+
+// Only the first move to a different target is free: the third attempt is
+// charged, so once the burst is spent requests stop after two attempts.
+func TestRetryBudgetChargesAttemptsBeyondTheSecond(t *testing.T) {
+	h := newHarness(t, `
+providers:
+  a: {type: openai, base_url: "{{upstream:a}}"}
+  b: {type: openai, base_url: "{{upstream:b}}"}
+routes: {m: {targets: [a/x, b/y]}}
+`+scarceRetries, map[string]http.Handler{"a": failing(503), "b": failing(502)})
+	for i, want := range []string{"3", "2", "2"} {
+		resp, body := h.post(chatBody)
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("request %d: %d %s", i, resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("X-Gateway-Attempts"); got != want {
+			t.Errorf("request %d: attempts = %s, want %s", i, got, want)
+		}
+	}
+}

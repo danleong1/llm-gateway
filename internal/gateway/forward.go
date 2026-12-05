@@ -56,13 +56,23 @@ func attemptPlan(targets, maxAttempts int) []int {
 	return plan
 }
 
+// chargesRetryBudget reports whether the next attempt, to target idx, spends a
+// retry: the first move from a failed target to a different one is free, so a
+// healthy fallback serves whatever the primary fails, and upstream load before a
+// breaker opens is at most 2x. Retries of the same target and every attempt
+// after the second are charged.
+func chargesRetryBudget(attempts, idx, prev int) bool {
+	return attempts > 1 || attempts == 1 && idx == prev
+}
+
 // forward sends the request down the target chain until one attempt succeeds.
 //
 // A failed attempt moves on to the next target when the error is retryable
-// (5xx, 429, timeouts, connection errors), the retry budget allows it, and
-// nothing has been written to the client yet. Targets whose circuit breaker is
-// open are skipped without an attempt. Retrying the same target waits a
-// jittered backoff; moving to a different target does not.
+// (5xx, 429, timeouts, connection errors), the retry budget allows it
+// (chargesRetryBudget), and nothing has been written to the client yet.
+// Targets whose circuit breaker is open are skipped without an attempt.
+// Retrying the same target waits a jittered backoff; moving to a different
+// target does not.
 func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *openai.Request, targets []target, start time.Time) result {
 	g.retries.OnRequest()
 	var lastErr error
@@ -70,11 +80,12 @@ func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *opena
 	attempts := 0
 	for _, idx := range attemptPlan(len(targets), g.cfg.Retry.MaxAttempts) {
 		t := &targets[idx]
-		if attempts > 0 && !g.retries.TryRetry() {
+		charged := chargesRetryBudget(attempts, idx, prev)
+		if charged && !g.retries.TryRetry() {
 			break
 		}
 		if !t.breaker.Allow() {
-			if attempts > 0 {
+			if charged {
 				g.retries.Refund()
 			}
 			if lastErr == nil {
