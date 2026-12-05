@@ -54,13 +54,21 @@ func TestUnlistedConcreteModelIsNotFound(t *testing.T) {
 	}
 }
 
-func TestModelsListsRoutesAndAllowedTargets(t *testing.T) {
-	h := newHarness(t, allowlistConfig, map[string]http.Handler{"a": okUpstream("a"), "b": okUpstream("b")})
-	resp, err := http.Get(h.srv.URL + "/v1/models")
+// models lists /v1/models as seen with the given bearer key ("" for none).
+func (h *harness) models(key string) (status int, ids, owners []string) {
+	h.t.Helper()
+	req, _ := http.NewRequest("GET", h.srv.URL+"/v1/models", nil)
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		h.t.Fatal(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, nil, nil
+	}
 	var list struct {
 		Data []struct {
 			ID      string `json:"id"`
@@ -68,17 +76,47 @@ func TestModelsListsRoutesAndAllowedTargets(t *testing.T) {
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
-		t.Fatal(err)
+		h.t.Fatal(err)
 	}
-	var ids, owners []string
 	for _, m := range list.Data {
 		ids = append(ids, m.ID)
 		owners = append(owners, m.OwnedBy)
+	}
+	return resp.StatusCode, ids, owners
+}
+
+func TestModelsListsRoutesAndAllowedTargets(t *testing.T) {
+	h := newHarness(t, allowlistConfig, map[string]http.Handler{"a": okUpstream("a"), "b": okUpstream("b")})
+	status, ids, owners := h.models(testKey)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d", status)
 	}
 	if want := []string{"a/direct", "a/x", "b/y", "m"}; !slices.Equal(ids, want) {
 		t.Errorf("ids = %v, want %v", ids, want)
 	}
 	if want := []string{"a", "a", "b", "llm-gateway"}; !slices.Equal(owners, want) {
 		t.Errorf("owned_by = %v, want %v", owners, want)
+	}
+}
+
+// /v1/models lists the models this key may use: it needs a valid key, and a
+// key with an allowlist sees only the models on it.
+func TestModelsRequiresKeyAndFollowsItsAllowlist(t *testing.T) {
+	h := newHarness(t, `
+providers:
+  a: {type: openai, base_url: "{{upstream:a}}", models: [direct]}
+  b: {type: openai, base_url: "{{upstream:b}}"}
+routes: {m: {targets: [a/x, b/y]}}
+teams: [{id: t, keys: [{id: k, hash: "{{hash}}", models: [m, a/direct, a/unlisted]}]}]
+`, map[string]http.Handler{"a": okUpstream("a"), "b": okUpstream("b")})
+
+	for _, key := range []string{"", "gw-wrong"} {
+		if status, ids, _ := h.models(key); status != http.StatusUnauthorized {
+			t.Errorf("key %q: status = %d, ids = %v, want 401", key, status, ids)
+		}
+	}
+	status, ids, _ := h.models(testKey)
+	if want := []string{"a/direct", "m"}; status != http.StatusOK || !slices.Equal(ids, want) {
+		t.Errorf("status = %d, ids = %v, want 200 %v", status, ids, want)
 	}
 }

@@ -9,7 +9,7 @@ How a chat request moves through the gateway, which package does what, and which
 | Route | Handler |
 |---|---|
 | `POST /v1/chat/completions` | `serveChat` |
-| `GET /v1/models` | `serveModels` (lists route names and the allowed `provider/model` targets) |
+| `GET /v1/models` | `serveModels` (bearer key required; lists the route names and allowed `provider/model` targets that the key's allowlist permits) |
 | `GET /metrics` | `Metrics.Handler` (OpenMetrics, with exemplars) |
 | `GET /healthz` | always 200 |
 | `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`) |

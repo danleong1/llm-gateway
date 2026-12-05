@@ -17,6 +17,7 @@ import (
 	"github.com/danleong1/llm-gateway/internal/auth"
 	"github.com/danleong1/llm-gateway/internal/budget"
 	"github.com/danleong1/llm-gateway/internal/config"
+	"github.com/danleong1/llm-gateway/internal/openai"
 	"github.com/danleong1/llm-gateway/internal/providers"
 	"github.com/danleong1/llm-gateway/internal/providers/anthropic"
 	"github.com/danleong1/llm-gateway/internal/providers/openaicompat"
@@ -172,9 +173,14 @@ func (g *Gateway) resolve(model string) ([]target, error) {
 	return out, nil
 }
 
-// serveModels lists every model resolve accepts: the routes and the allowed
-// concrete targets.
-func (g *Gateway) serveModels(w http.ResponseWriter, _ *http.Request) {
+// serveModels lists the models the caller's key may use: every model resolve
+// accepts (the routes and the allowed concrete targets) that the key allows.
+func (g *Gateway) serveModels(w http.ResponseWriter, r *http.Request) {
+	principal, err := g.auth.Authenticate(r)
+	if err != nil {
+		openai.WriteError(w, http.StatusUnauthorized, "authentication_error", err.Error())
+		return
+	}
 	type model struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
@@ -182,10 +188,14 @@ func (g *Gateway) serveModels(w http.ResponseWriter, _ *http.Request) {
 	}
 	data := make([]model, 0, len(g.cfg.Routes)+len(g.targets))
 	for name := range g.cfg.Routes {
-		data = append(data, model{ID: name, Object: "model", OwnedBy: "llm-gateway"})
+		if principal.Allows(name) {
+			data = append(data, model{ID: name, Object: "model", OwnedBy: "llm-gateway"})
+		}
 	}
 	for name, t := range g.targets {
-		data = append(data, model{ID: name, Object: "model", OwnedBy: t.provider.Name()})
+		if principal.Allows(name) {
+			data = append(data, model{ID: name, Object: "model", OwnedBy: t.provider.Name()})
+		}
 	}
 	slices.SortFunc(data, func(a, b model) int { return strings.Compare(a.ID, b.ID) })
 	w.Header().Set("Content-Type", "application/json")

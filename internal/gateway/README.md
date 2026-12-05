@@ -38,7 +38,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 ## Observability invariants
 
 - Metric labels come from config or fixed sets: team, route or target name, status, outcome, direction. `rl.model` is set only after `resolve` succeeds.
-- **`resolve` accepts only routes and `config.Targets`** (every route's targets plus each provider's `models`). Any other `provider/model` is 404 `model_not_found`, so a caller cannot mint new target or model labels or breakers. `New` builds every target and its breaker up front; `/v1/models` lists the same set.
+- **`resolve` accepts only routes and `config.Targets`** (every route's targets plus each provider's `models`). Any other `provider/model` is 404 `model_not_found`, so a caller cannot mint new target or model labels or breakers. `New` builds every target and its breaker up front; `/v1/models` lists the same set, narrowed to what the caller's key allows (`Principal.Allows`), and returns 401 without a valid key.
 - The access log records IDs, tokens and cost. Never prompt or completion text, never the bearer key.
 
 ## Tests
@@ -59,6 +59,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 - `TestUnlistedConcreteModelIsNotFound`: route targets and provider `models` resolve; anything else is 404, never reaches an upstream and never becomes a label.
 - `TestModelsListsRoutesAndAllowedTargets`
+- `TestModelsRequiresKeyAndFollowsItsAllowlist`: no or wrong key is 401; a key with an allowlist sees only its resolvable models.
 
 `holds_test.go`:
 
