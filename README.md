@@ -94,7 +94,7 @@ The `demo` route sends traffic to the mock provider first and falls back to Olla
 ./scripts/failover-demo.sh
 ```
 
-The script makes the mock fail every request. The first few requests show `X-Gateway-Attempts: 2` (the mock failed, Ollama served). Then the mock's circuit breaker opens and requests go straight to Ollama (`attempts: 1`). After the mock recovers and the open period ends, half-open probes close the breaker and traffic returns to the mock. Every step shows up in Grafana and Jaeger.
+The script makes the mock fail every request. The first 20 requests show `X-Gateway-Attempts: 2` (the mock failed, Ollama served). Then the mock's circuit breaker opens and requests go straight to Ollama (`attempts: 1`). After the mock recovers and the open period ends, half-open probes close the breaker and traffic returns to the mock. Every step shows up in Grafana and Jaeger.
 
 ## Benchmarks
 

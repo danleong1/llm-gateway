@@ -61,10 +61,11 @@ retry:
 
 circuit_breaker:
   window: 30s
-  min_requests: 5
+  min_requests: 20
   failure_rate: 0.5
   open_duration: 15s
   half_open_probes: 2
+  shared: true # both replicas share Redis
 
 # Local-dev keys: gw-dev-search, gw-dev-support
 # Load-test keys (loadtest/): gw-dev-loadtest, gw-dev-limited, gw-dev-budget

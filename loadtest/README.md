@@ -86,7 +86,7 @@ The circuit breaker usually opens before the retry budget matters. To measure ea
 
 The compose images only change when rebuilt. `run.sh host` builds the working tree, runs it on the host on `:8082` against the compose stack's mocks and Redis (the compose gateways on 8080/8081 are left alone), and writes results with a `-v2` suffix:
 
-- `loadtest/host/shipped.yaml` (the breaker and retry settings of `deploy/gateway.yaml`): `partial` (success ≥ 99%, ≤ 1.35 attempts per request, since the first failover is free), `down` straight after it (`down-after-partial-v2`), `down` again after 35s (`down-fresh-window-v2`), and `slow` (`slow-priority-v2`, the baseline: every request waits for mock A).
+- `loadtest/host/shipped.yaml` (the breaker and retry settings of `deploy/gateway.yaml` at the time: `min_requests: 5`, not shared): `partial` (success ≥ 99%, ≤ 1.35 attempts per request, since the first failover is free), `down` straight after it (`down-after-partial-v2`), `down` again after 35s (`down-fresh-window-v2`), and `slow` (`slow-priority-v2`, the baseline: every request waits for mock A).
 - `loadtest/host/least-latency.yaml`: `slow` with `strategy: least_latency`.
 - `loadtest/host/hedge.yaml`: `slow` with `hedge_after: 50ms`.
 

@@ -1,6 +1,7 @@
-# Host gateway for loadtest/failover.js with the breaker and retry settings of
-# deploy/gateway.yaml, to measure a build of the working tree next to the
-# compose stack (`run.sh host`). Upstreams are the two mocks only.
+# Host gateway for loadtest/failover.js with the breaker and retry settings
+# deploy/gateway.yaml had for the v2 runs (min_requests 5, not shared), to
+# measure a build of the working tree next to the compose stack (`run.sh host`).
+# Upstreams are the two mocks only.
 listen: ":8082"
 
 providers:

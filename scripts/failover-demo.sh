@@ -19,7 +19,7 @@ call
 
 echo "== mock now fails every request (503)"
 faults '{"error_rate":1,"error_status":503}'
-for i in $(seq 1 8); do printf "  #%d " "$i"; call; done
+for i in $(seq 1 22); do printf "  #%d " "$i"; call; done
 echo "   (attempts drop to 1 once the mock's circuit opens)"
 
 echo "== mock healed; waiting out the 15s open period"
