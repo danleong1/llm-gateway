@@ -103,7 +103,7 @@ func TestNoHedgeWhenPrimaryIsFast(t *testing.T) {
 			t.Fatalf("served by %s, want a/x", got)
 		}
 	}
-	if bCalls.Load() != 0 || strings.Contains(h.metrics(), "gateway_hedges_total{") {
+	if bCalls.Load() != 0 || !strings.Contains(h.metrics(), `gateway_hedges_total{target="b/y"} 0`) {
 		t.Errorf("b called %d times; no hedge should start when a answers before hedge_after", bCalls.Load())
 	}
 }

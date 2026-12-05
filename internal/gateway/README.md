@@ -54,6 +54,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 `gateway_test.go` builds a real `Gateway` with `newHarness`: YAML config, `httptest` upstreams (`okUpstream`, `failing`, `counting`) and `miniredis`.
 
 - `TestRequiresAPIKey`, `TestRateLimitedPerKey`, `TestTPMReconciledWithActualUsage`, `TestBudgetHoldsAndSettles`, `TestMetricsExposed`
+- `TestCountersExistBeforeFirstIncrement`: attempt, failover and hedge counters exist at 0 for every target before any request, so `rate()` counts an outage's first failures.
 - `TestRateLimitHeadersReportTightestBucket`, `TestRateLimitHeadersOmitUnlimitedDimension`, `TestRequestAboveTokenCapacityHasNoRetryAfter`
 
 `failover_test.go`:
