@@ -27,7 +27,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 ## Forwarding invariants
 
 1. **`attemptPlan` wraps the chain** (`a, b, a, ...`) up to `retry.max_attempts`, so a single-target route still gets retries.
-2. **Only retryable errors move on.** 5xx, 408, 429, 529, transport errors and our own timeouts. A non-retryable upstream 4xx is passed through with its status by `writeUpstreamError`.
+2. **Only retryable errors move on.** 5xx, 408, 429, 529, transport errors and our own timeouts. A non-retryable upstream 4xx is passed through with its status by `writeUpstreamError` as `upstream_error`. A request the adapter rejects before calling upstream (a `*providers.Error` with `Type` set, such as an untranslatable Anthropic tool request) is returned with that type and the adapter's message alone, for example 400 `invalid_request_error`.
 3. **Open breakers are skipped without an attempt.** If no attempt was made at all, the client gets 503 `no_healthy_providers` with `Retry-After`.
 4. **A non-stream response commits when it is written.** Nothing is written to the client until an attempt succeeds.
 5. **A stream commits on its first chunk.** `tryStream` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
@@ -50,6 +50,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 `failover_test.go`:
 
 - `TestFailsOverOnRetryableError`, `TestDoesNotFailOverOnClientError`
+- `TestAdapterRejectionIsInvalidRequest`: an Anthropic translation failure is 400 `invalid_request_error`, never reaches the upstream.
 - `TestStreamFailsOverBeforeFirstToken`, `TestMidStreamFailureIsReportedInBand`
 - `TestCircuitOpensAndSkipsTarget`, `TestAllTargetsFail`
 

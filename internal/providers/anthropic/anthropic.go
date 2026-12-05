@@ -79,7 +79,7 @@ type messagesRequest struct {
 }
 
 func badRequest(format string, args ...any) *providers.Error {
-	return &providers.Error{Status: http.StatusBadRequest, Message: fmt.Sprintf(format, args...)}
+	return &providers.Error{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: fmt.Sprintf(format, args...)}
 }
 
 // translateRequest maps an OpenAI chat request to a Messages API request.

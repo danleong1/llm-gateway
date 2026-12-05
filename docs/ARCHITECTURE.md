@@ -80,7 +80,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | Is an error retryable? | `classify`, on top of `providers.IsRetryable` and `providers.RetryableStatus` |
 | When a stream commits to a target | `tryStream` (first chunk received before `timeouts.first_token`) |
 | Client-facing error body | `openai.WriteError`; in-band after commit: `writeStreamError` |
-| Upstream 4xx pass-through | `writeUpstreamError` |
+| Upstream 4xx pass-through, adapter rejections | `writeUpstreamError` |
 | Metrics, span attributes, access log for a request | `observe` |
 | Attempt metrics and span | `startAttempt` |
 | Is the gateway ready? | `serveReady` |

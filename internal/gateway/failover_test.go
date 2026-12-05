@@ -1,12 +1,15 @@
 package gateway
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/danleong1/llm-gateway/internal/openai"
 )
 
 // counting wraps a handler and counts calls.
@@ -56,9 +59,41 @@ func TestDoesNotFailOverOnClientError(t *testing.T) {
 		"a": failing(400),
 		"b": counting(&bCalls, okUpstream("from-b")),
 	})
-	resp, _ := h.post(chatBody)
+	resp, body := h.post(chatBody)
 	if resp.StatusCode != 400 || bCalls.Load() != 0 {
 		t.Fatalf("status %d, b called %d times; a 400 must not be retried", resp.StatusCode, bCalls.Load())
+	}
+	if !strings.Contains(body, `"type":"upstream_error"`) || !strings.Contains(body, "a: upstream status 400: boom") {
+		t.Errorf("an upstream 400 should pass through as upstream_error: %s", body)
+	}
+}
+
+// A request the adapter refuses to translate never reaches the upstream and is
+// the client's mistake, not the provider's: 400 invalid_request_error with the
+// adapter's message alone.
+func TestAdapterRejectionIsInvalidRequest(t *testing.T) {
+	var calls atomic.Int64
+	h := newHarness(t, `
+providers: {c: {type: anthropic, base_url: "{{upstream:c}}"}}
+routes: {m: {targets: [c/claude]}}
+teams: [{id: t, keys: [{id: k, hash: "{{hash}}"}]}]
+`, map[string]http.Handler{"c": counting(&calls, failing(500))})
+
+	for _, stream := range []string{"false", "true"} {
+		resp, body := h.post(`{"model":"m","stream":` + stream + `,"tool_choice":"required","messages":[{"role":"user","content":"hi"}]}`)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("stream=%s: status %d %s", stream, resp.StatusCode, body)
+		}
+		var e openai.ErrorBody
+		if err := json.Unmarshal([]byte(body), &e); err != nil {
+			t.Fatal(err)
+		}
+		if want := (openai.ErrorDetail{Type: "invalid_request_error", Message: "tool_choice is only allowed when tools are specified"}); e.Error != want {
+			t.Errorf("stream=%s: error = %+v, want %+v", stream, e.Error, want)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Errorf("upstream called %d times for a request the adapter rejected", calls.Load())
 	}
 }
 
