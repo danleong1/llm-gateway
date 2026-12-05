@@ -27,6 +27,7 @@ import (
 	"github.com/danleong1/llm-gateway/internal/router"
 	"github.com/danleong1/llm-gateway/internal/store"
 	"github.com/danleong1/llm-gateway/internal/telemetry"
+	"github.com/danleong1/llm-gateway/internal/usage"
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
@@ -41,6 +42,7 @@ type Gateway struct {
 	rdb     *redis.Client
 	store   *store.Store       // nil unless store is postgres
 	admin   http.Handler       // nil unless a store and an admin token are set
+	ledger  *usage.Writer      // nil unless store is postgres
 	limiter *ratelimit.Limiter // nil when Redis is not configured
 	budgets *budget.Monthly    // nil when Redis is not configured
 	retries *router.RetryBudget
@@ -96,6 +98,13 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		m:       opts.Metrics,
 		tracer:  otel.Tracer("llm-gateway"),
 		log:     opts.Logger,
+	}
+	if opts.Store != nil {
+		g.ledger = usage.NewWriter(opts.Store, usage.Options{
+			Queue:         cfg.Postgres.LedgerQueue,
+			Batch:         cfg.Postgres.LedgerBatch,
+			FlushInterval: cfg.Postgres.LedgerFlushInterval,
+		}, g.m, opts.Logger)
 	}
 	switch {
 	case opts.AdminToken != "" && opts.Store != nil:

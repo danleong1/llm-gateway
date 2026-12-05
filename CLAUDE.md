@@ -87,6 +87,7 @@ One line each. The docs above hold the details.
 22. **3+ return values besides `error` → return a struct** → Callers read fields by name.
 23. **Errors carry their kind** → Sentinels (`ErrExceeded`, `ErrExceedsCapacity`, `ErrUnauthorized`) are matched with `errors.Is`; upstream failures are `*providers.Error` with `Retryable` set by the adapter; add context with `fmt.Errorf("...: %w", err)` when the caller cannot tell where an error came from.
 24. **Never commit `SPEC.md`, `.env` or real provider keys** → `.env` is gitignored; `SPEC.md` is excluded locally.
+25. **Ledger writes never block the response** → `usage.Writer.Record` drops and counts when its queue is full; nothing on the request path waits for Postgres. See [usage README](internal/usage/README.md).
 
 ## Architecture (How Requests Flow)
 

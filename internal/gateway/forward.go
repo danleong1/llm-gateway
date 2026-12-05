@@ -30,6 +30,7 @@ type result struct {
 	usage    *openai.Usage // reported by the provider, when available
 	outChars int           // streamed characters, to estimate usage without a report
 	attempts int
+	ttft     time.Duration // from request arrival to the first streamed chunk; 0 for non-streams
 }
 
 // tokens returns the request's token usage: the provider's report if there is
@@ -182,7 +183,8 @@ func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *ope
 	// The attempt's latency and outcome are measured to the first token: from
 	// here on the target is committed and only in-band errors remain.
 	done(nil)
-	telemetry.ObserveWithTrace(ctx, g.m.TTFT.WithLabelValues(t.name), time.Since(start).Seconds())
+	res := result{target: t, ttft: time.Since(start)}
+	telemetry.ObserveWithTrace(ctx, g.m.TTFT.WithLabelValues(t.name), res.ttft.Seconds())
 
 	setRouteHeaders(w, t, attempt)
 	h := w.Header()
@@ -192,7 +194,6 @@ func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *ope
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 
-	res := result{target: t}
 	wantUsage := req.WantsUsage()
 	for chunk := first; ; {
 		res.outChars += len(chunk.Text)

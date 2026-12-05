@@ -29,7 +29,7 @@ func TestDefaults(t *testing.T) {
 	if want := (Budget{HoldTTL: 7*time.Minute + 34*time.Second, SweepInterval: 30 * time.Second}); c.Budget != want {
 		t.Errorf("budget = %+v, want %+v", c.Budget, want)
 	}
-	if want := (Postgres{URLEnv: "DATABASE_URL", KeyCacheTTL: 30 * time.Second}); c.Store != "config" || c.Postgres != want {
+	if want := (Postgres{URLEnv: "DATABASE_URL", KeyCacheTTL: 30 * time.Second, LedgerQueue: 10_000, LedgerBatch: 500, LedgerFlushInterval: time.Second}); c.Store != "config" || c.Postgres != want {
 		t.Errorf("store = %q, postgres = %+v, want config and %+v", c.Store, c.Postgres, want)
 	}
 }
@@ -93,6 +93,8 @@ func TestValidationErrors(t *testing.T) {
 		{"negative sweep interval", `budget: {sweep_interval: -1s}`, "sweep_interval"},
 		{"unknown store", `store: mysql`, "store must be config or postgres"},
 		{"key cache longer than the revocation bound", `postgres: {key_cache_ttl: 61s}`, "key_cache_ttl"},
+		{"ledger batch above its queue", `postgres: {ledger_queue: 10, ledger_batch: 11}`, "ledger_queue >= ledger_batch"},
+		{"negative ledger flush interval", `postgres: {ledger_flush_interval: -1s}`, "ledger_flush_interval"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))

@@ -27,6 +27,9 @@ var (
 	adminDSN  string
 	startErr  error
 	databases atomic.Int64
+
+	dsnsMu sync.Mutex
+	dsns   = map[*store.Store]string{}
 )
 
 // Main runs the package's tests and then stops the container, if one started.
@@ -72,6 +75,9 @@ func New(t *testing.T) *store.Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
+	dsnsMu.Lock()
+	dsns[s] = dsn
+	dsnsMu.Unlock()
 	if err := s.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +85,38 @@ func New(t *testing.T) *store.Store {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// UsageRows reads every ledger row of a store made by New, ordered by
+// created_at then request_id, on a connection of its own.
+func UsageRows(t *testing.T, s *store.Store) []store.Usage {
+	t.Helper()
+	dsnsMu.Lock()
+	dsn := dsns[s]
+	dsnsMu.Unlock()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	rows, err := conn.Query(ctx, `
+		SELECT request_id, team_id, key_id, logical_model, provider, model, prompt_tokens, completion_tokens,
+		       cost_micros, status, attempts, ttft_ms, latency_ms, created_at
+		FROM usage ORDER BY created_at, request_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (store.Usage, error) {
+		var u store.Usage
+		err := row.Scan(&u.RequestID, &u.TeamID, &u.KeyID, &u.LogicalModel, &u.Provider, &u.Model, &u.PromptTokens, &u.CompletionTokens,
+			&u.CostMicros, &u.Status, &u.Attempts, &u.TTFTMillis, &u.LatencyMillis, &u.CreatedAt)
+		return u, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func start() {

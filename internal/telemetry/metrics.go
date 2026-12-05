@@ -35,6 +35,11 @@ type Metrics struct {
 	RedisErrors     *prometheus.CounterVec   // op
 	StoreErrors     *prometheus.CounterVec   // op
 	Inflight        prometheus.Gauge
+
+	LedgerQueueDepth  prometheus.Gauge
+	LedgerRowsWritten prometheus.Counter
+	LedgerRowsDropped *prometheus.CounterVec // reason
+	LedgerFlushErrors prometheus.Counter
 }
 
 func NewMetrics() *Metrics {
@@ -60,6 +65,11 @@ func NewMetrics() *Metrics {
 		RedisErrors:     f.counter("gateway_redis_errors_total", "Redis failures, handled by the configured failure mode.", "op"),
 		StoreErrors:     f.counter("gateway_store_errors_total", "Postgres failures outside the admin API and the ledger writer.", "op"),
 		Inflight:        f.plainGauge("gateway_inflight_requests", "Requests currently being served."),
+
+		LedgerQueueDepth:  f.plainGauge("gateway_ledger_queue_depth", "Usage rows queued for the ledger, not yet written."),
+		LedgerRowsWritten: f.plainCounter("gateway_ledger_rows_written_total", "Usage rows written to the Postgres ledger."),
+		LedgerRowsDropped: f.counter("gateway_ledger_rows_dropped_total", "Usage rows never written: the queue was full, or their batch insert failed.", "reason"),
+		LedgerFlushErrors: f.plainCounter("gateway_ledger_flush_errors_total", "Failed ledger batch inserts."),
 	}
 }
 
@@ -98,6 +108,12 @@ func (f factory) gauge(name, help string, labels ...string) *prometheus.GaugeVec
 	g := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: name, Help: help}, labels)
 	f.reg.MustRegister(g)
 	return g
+}
+
+func (f factory) plainCounter(name, help string) prometheus.Counter {
+	c := prometheus.NewCounter(prometheus.CounterOpts{Name: name, Help: help})
+	f.reg.MustRegister(c)
+	return c
 }
 
 func (f factory) plainGauge(name, help string) prometheus.Gauge {

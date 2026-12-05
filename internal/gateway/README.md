@@ -12,6 +12,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 | `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
 | `holds.go` | `SweepHolds`, the periodic release of expired budget holds |
+| `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger` |
 
 ## Admission invariants
 
@@ -40,6 +41,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - Metric labels come from config or fixed sets: team, route or target name, status, outcome, direction. `rl.model` is set only after `resolve` succeeds.
 - **`resolve` accepts only routes and `config.Targets`** (every route's targets plus each provider's `models`). Any other `provider/model` is 404 `model_not_found`, so a caller cannot mint new target or model labels or breakers. `New` builds every target and its breaker up front; `/v1/models` lists the same set, narrowed to what the caller's key allows (`Principal.Allows`), and returns 401 without a valid key.
 - The access log records IDs, tokens and cost. Never prompt or completion text, never the bearer key.
+- **With a store, `observe` queues one ledger row per authenticated request** through `recordUsage` â†’ `usage.Writer.Record`, after `settle`, on every exit path (including 4xx and 5xx). It never blocks: a full queue drops and counts the row. See the [usage README](../usage/README.md).
 
 ## Tests
 
@@ -81,6 +83,11 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 - `TestAdminAPIOnlyWithStoreAndToken`: `/admin` is 404 with `store: config`.
 - `TestAdminChangesApplyWithoutRestart`: a team and key made through `/admin` serve traffic; a PATCH to RPM or budget applies to the next request; a revoked key is 401 on the next request.
+
+`ledger_test.go` (store harness):
+
+- `TestLedgerRecordsEveryOutcome`: one row per authenticated request with its status, attempts, serving target, tokens, cost and TTFT, for success, stream, failover, all-failed, 429, 402 and 404; none for a 401.
+- `TestFullLedgerQueueNeverDelaysResponses`: with the queue full and no writer, responses are unaffected and overflow is counted.
 
 `redis_test.go` (miniredis closed mid-test):
 

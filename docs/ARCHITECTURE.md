@@ -17,7 +17,7 @@ How a chat request moves through the gateway, which package does what, and which
 
 `serveChat` (`internal/gateway/chat.go`) runs these steps in order. Any step that rejects writes an OpenAI-shaped error with `openai.WriteError` and returns.
 
-1. **Trace and observe.** Extract `traceparent`, start the `chat.completions` span, wrap the writer in `statusRecorder` and `deadlineWriter` (each write bounded by `timeouts.client_write`), and `defer observe(...)`. `observe` records request metrics, span attributes and one access-log line on every exit path.
+1. **Trace and observe.** Extract `traceparent`, start the `chat.completions` span, wrap the writer in `statusRecorder` and `deadlineWriter` (each write bounded by `timeouts.client_write`), and `defer observe(...)`. `observe` records request metrics, span attributes and one access-log line on every exit path, and with a store queues the request's usage-ledger row (`recordUsage`), never blocking.
 2. **Authenticate.** `Gateway.authenticate` calls `auth.Authenticator.Authenticate`, which hashes the bearer key with `auth.HashKey` and looks up the `Principal` (team and key): in the config file's teams, or with `store: postgres` in Postgres behind a per-replica cache (`postgres.key_cache_ttl`, at most 60s). 401 for a bad key; 503 `service_unavailable` when the store cannot be reached.
 3. **Parse.** Read at most `maxBodyBytes` and call `openai.ParseRequest`. 400 on failure.
 4. **Allow.** `Principal.Allows` checks the key's model allowlist. 403 on failure.
@@ -46,6 +46,7 @@ How a chat request moves through the gateway, which package does what, and which
 | `internal/auth` | Key hashing, lookup (config map or cached `KeyStore`), model allowlist. |
 | `internal/admin` | Admin API: teams, keys, usage. [README](../internal/admin/README.md) |
 | `internal/store` | Postgres: migrations, teams, keys, usage ledger, partitions. [README](../internal/store/README.md) |
+| `internal/usage` | Batched, non-blocking usage-ledger writer. [README](../internal/usage/README.md) |
 | `internal/config` | YAML loading, defaults, validation (`config.Parse`). |
 | `internal/openai` | Client-facing wire types, `ParseRequest`, token estimates, `WriteError`. |
 | `internal/pricing` | USD-per-1M-token table to micro-dollars. |
@@ -89,6 +90,8 @@ One rule, one function. Extend the owner; do not write a second version.
 | Client-facing error body | `openai.WriteError`; in-band after commit: `writeStreamError` |
 | Upstream 4xx pass-through, adapter rejections | `writeUpstreamError` |
 | Metrics, span attributes, access log for a request | `observe` |
+| What a request's ledger row holds | `Gateway.recordUsage` |
+| Queue or drop a ledger row; when to flush a batch | `usage.Writer.Record`, `usage.Writer.Run` |
 | Attempt metrics and span | `startAttempt` |
 | Is the gateway ready? | `serveReady` |
 | Is the admin token right? | `admin.requireToken` |

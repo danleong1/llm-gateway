@@ -67,6 +67,10 @@ type Budget struct {
 type Postgres struct {
 	URLEnv      string        `yaml:"url_env"`       // environment variable holding the connection URL
 	KeyCacheTTL time.Duration `yaml:"key_cache_ttl"` // how long a replica trusts a looked-up key; at most MaxKeyCacheTTL
+
+	LedgerQueue         int           `yaml:"ledger_queue"`          // usage rows waiting to be written; more are dropped
+	LedgerBatch         int           `yaml:"ledger_batch"`          // rows per insert
+	LedgerFlushInterval time.Duration `yaml:"ledger_flush_interval"` // longest a row waits for a partial batch
 }
 
 // MaxKeyCacheTTL bounds key_cache_ttl, and so how long a revoked key can
@@ -197,6 +201,9 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.Store, "config")
 	setDefault(&c.Postgres.URLEnv, "DATABASE_URL")
 	setDefault(&c.Postgres.KeyCacheTTL, 30*time.Second)
+	setDefault(&c.Postgres.LedgerQueue, 10_000)
+	setDefault(&c.Postgres.LedgerBatch, 500)
+	setDefault(&c.Postgres.LedgerFlushInterval, time.Second)
 }
 
 // MaxRequestDuration is the longest a request can spend forwarding: every
@@ -240,6 +247,9 @@ func (c *Config) validate() error {
 	}
 	if c.Postgres.KeyCacheTTL < 0 || c.Postgres.KeyCacheTTL > MaxKeyCacheTTL {
 		return fmt.Errorf("postgres.key_cache_ttl must be between 0 and %s, so revocations take effect within it", MaxKeyCacheTTL)
+	}
+	if c.Postgres.LedgerBatch < 0 || c.Postgres.LedgerQueue < c.Postgres.LedgerBatch || c.Postgres.LedgerFlushInterval < 0 {
+		return fmt.Errorf("postgres: ledger_batch, ledger_queue and ledger_flush_interval must be positive, with ledger_queue >= ledger_batch")
 	}
 	seen := map[string]bool{}
 	for _, t := range c.Teams {
