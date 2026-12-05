@@ -62,6 +62,8 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 - `TestSweeperReleasesOrphanedHold`: a hold nobody settles is released after its TTL, counted in `gateway_budget_holds_swept_total`, and `SweepHolds` stops with its context.
 
-## Known gaps
+`redis_test.go` (miniredis closed mid-test):
 
-- No test covers the `fail_open` and `fail_closed` paths in `redisDown`.
+- `TestRedisDownAtAdmissionFailOpenServesUnmetered`: 200, no rate-limit headers, one error each for `ratelimit` and `budget`.
+- `TestRedisDownAtAdmissionFailClosedRejects`: 503 `service_unavailable`, upstream never called, `/readyz` 503.
+- `TestRedisDownAtSettlementStillServes`: both modes serve the response and count the failed settle; once Redis is back, the sweeper releases the hold.
