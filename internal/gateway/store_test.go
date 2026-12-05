@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -80,9 +81,10 @@ func TestStoreDownIsServiceUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	b, _ := io.ReadAll(ready.Body)
 	ready.Body.Close()
-	if ready.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("/readyz = %d with the store down, want 503", ready.StatusCode)
+	if ready.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(b), "postgres unreachable") {
+		t.Errorf("/readyz = %d %q with the store down, want 503 postgres unreachable", ready.StatusCode, b)
 	}
 }
 

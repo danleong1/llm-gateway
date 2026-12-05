@@ -13,7 +13,7 @@ How a chat request moves through the gateway, which package does what, and which
 | `GET /metrics` | `Metrics.Handler` (OpenMetrics, with exemplars) |
 | `/admin/...` | `internal/admin` (only with `store: postgres` and `GATEWAY_ADMIN_TOKEN`; see [admin README](../internal/admin/README.md)) |
 | `GET /healthz` | always 200 |
-| `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`, and Postgres when it is the store) |
+| `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`, and Postgres when it is the store; with a store and Redis, 503 until the first budget reconcile pass completes) |
 
 `serveChat` (`internal/gateway/chat.go`) runs these steps in order. Any step that rejects writes an OpenAI-shaped error with `openai.WriteError` and returns.
 

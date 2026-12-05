@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -77,5 +78,59 @@ func TestReconcileRestoresSpendAndNeverLowersIt(t *testing.T) {
 	}
 	if want := `gateway_budget_ledger_drift_usd{team="capped"} 0.009`; !strings.Contains(h.metrics(), want) {
 		t.Errorf("metrics missing %s", want)
+	}
+}
+
+// A replica is not ready until a reconcile pass has completed, so it never
+// takes traffic while Redis is missing spend the ledger has. A failed first
+// pass (Redis down) is retried, and readiness follows the first one that works.
+func TestNotReadyUntilFirstReconcilePass(t *testing.T) {
+	h := newStoreHarness(t, storeConfig, map[string]http.Handler{"a": okUpstream("hi")})
+	ready := func() (int, string) {
+		resp, err := http.Get(h.srv.URL + "/readyz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	err := h.st.InsertUsage(context.Background(), []store.Usage{{RequestID: "r", TeamID: "t", KeyID: "k", LogicalModel: "m", CostMicros: 5000, Status: 200, CreatedAt: time.Now()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, body := ready(); code != http.StatusServiceUnavailable || !strings.Contains(body, "reconciled") {
+		t.Fatalf("/readyz before any reconcile pass = %d %q, want 503", code, body)
+	}
+
+	h.mr.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.gw.ReconcileBudgets(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	time.Sleep(3 * reconcileRetry / 2)
+	if code, _ := ready(); code != http.StatusServiceUnavailable {
+		t.Errorf("/readyz = %d after a failed first pass, want 503", code)
+	}
+
+	if err := h.mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * reconcileRetry)
+	for code, _ := ready(); code != http.StatusOK; code, _ = ready() {
+		if time.Now().After(deadline) {
+			t.Fatalf("/readyz still %d after Redis came back", code)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	month := "budget:{t}:" + time.Now().UTC().Format("2006-01")
+	if got := h.mr.HGet(month, "spent"); got != "5000" {
+		t.Errorf("ready with spent = %q, want the ledger's 5000 restored first", got)
 	}
 }

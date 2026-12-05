@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/danleong1/llm-gateway/internal/admin"
@@ -45,10 +46,13 @@ type Gateway struct {
 	ledger  *usage.Writer      // nil unless store is postgres
 	limiter *ratelimit.Limiter // nil when Redis is not configured
 	budgets *budget.Monthly    // nil when Redis is not configured
-	retries *router.RetryBudget
-	m       *telemetry.Metrics
-	tracer  trace.Tracer
-	log     *slog.Logger
+	// reconciled is set once ReconcileBudgets completes its first pass; with a
+	// store and Redis, the replica is not ready before then.
+	reconciled atomic.Bool
+	retries    *router.RetryBudget
+	m          *telemetry.Metrics
+	tracer     trace.Tracer
+	log        *slog.Logger
 }
 
 // Options carries the gateway's external dependencies.
@@ -170,6 +174,10 @@ func (g *Gateway) serveReady(w http.ResponseWriter, r *http.Request) {
 	if g.store != nil {
 		if err := g.store.Ping(ctx); err != nil {
 			http.Error(w, "postgres unreachable", http.StatusServiceUnavailable)
+			return
+		}
+		if g.budgets != nil && !g.reconciled.Load() {
+			http.Error(w, "budget spend not yet reconciled with the ledger", http.StatusServiceUnavailable)
 			return
 		}
 	}

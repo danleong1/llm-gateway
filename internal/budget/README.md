@@ -31,7 +31,7 @@ A replica that dies between `Reserve` and `Settle` (or whose `Settle` fails beca
 
 ## Reconciliation with the ledger
 
-With `store: postgres`, the usage ledger is the source of truth for spend and Redis is the fast, admission-time copy. Every replica runs `Gateway.ReconcileBudgets`: once at startup, then every `postgres.reconcile_interval` (default 5m). Each pass reads each team's `SUM(cost_micros)` for this month from the ledger (`store.MonthSpend`) and calls `Monthly.Reconcile`, whose script (`reconcileSrc`) sets `spent = max(spent, ledger)` in one step:
+With `store: postgres`, the usage ledger is the source of truth for spend and Redis is the fast, admission-time copy. Every replica runs `Gateway.ReconcileBudgets`: at startup, retried every second (`reconcileRetry`) until a pass reconciles every team, then every `postgres.reconcile_interval` (default 5m). `/readyz` is 503 until that first pass completes, so a new replica never admits requests against Redis spend the ledger has not restored yet. Each pass reads each team's `SUM(cost_micros)` for this month from the ledger (`store.MonthSpend`) and calls `Monthly.Reconcile`, whose script (`reconcileSrc`) sets `spent = max(spent, ledger)` in one step:
 
 - **Redis lost the month** (restart without persistence, flushed or expired key): `spent` is restored from the ledger and the key gets its 40-day TTL back. Counted in `gateway_budget_spend_restored_total{team}`.
 - **Redis is ahead of the ledger:** normal. Settle adds to `spent` synchronously, but the ledger row is written later in a batch, so the ledger trails Redis by the rows still queued. Nothing changes.
@@ -39,7 +39,7 @@ With `store: postgres`, the usage ledger is the source of truth for spend and Re
 
 **Why it only raises, never lowers.** Lowering `spent` to the ledger sum would erase the cost of every request that has settled but whose row is still queued (or was dropped), letting the team spend that money again: an undercount. The ledger only ever contains settled requests, so it never exceeds true spend; raising Redis to it cannot overcount. Raising also composes with settles racing the pass: `reconcileSrc` and `settleSrc` are each atomic, and a raise never removes an increment.
 
-**What it does not cover.** Between a Redis loss and the next pass, admission sees too little spend (up to one `reconcile_interval`). And if a request settles after the loss and the pass runs before its row is flushed, `max` picks the ledger's older total, so that request's cost is missing until a pass after its row lands. Both gaps close by themselves and never lower `spent`. A row the ledger dropped (`gateway_ledger_rows_dropped_total`) is never restored; Redis still has its cost unless Redis is lost too.
+**What it does not cover.** If Redis loses data while replicas are running, admission sees too little spend until the next pass (up to one `reconcile_interval`); only startup is gated by readiness. And if a request settles after the loss and the pass runs before its row is flushed, `max` picks the ledger's older total, so that request's cost is missing until a pass after its row lands. Both gaps close by themselves and never lower `spent`. A row the ledger dropped (`gateway_ledger_rows_dropped_total`) is never restored; Redis still has its cost unless Redis is lost too.
 
 ## Owners
 

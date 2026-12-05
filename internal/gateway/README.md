@@ -13,7 +13,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
 | `holds.go` | `SweepHolds`, the periodic release of expired budget holds; `runEvery` |
 | `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger`, `MaintainPartitions` |
-| `reconcile.go` | `ReconcileBudgets`, `reconcileBudgets`: raise Redis budget spend to the ledger sum |
+| `reconcile.go` | `ReconcileBudgets`, `reconcileBudgets`: raise Redis budget spend to the ledger sum; the first complete pass makes `serveReady` report ready |
 
 ## Admission invariants
 
@@ -77,7 +77,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 `store_test.go` (`newStoreHarness`: `store: postgres`, YAML teams seeded into a fresh Postgres from `storetest`; skipped without Docker):
 
 - `TestKeysAndLimitsComeFromStore`: seeded and store-created keys authenticate; RPM and budget come from the store's team row.
-- `TestStoreDownIsServiceUnavailable`: an unreachable store is 503 `service_unavailable`, never 401; counted in `gateway_store_errors_total{op="auth"}`; `/readyz` 503.
+- `TestStoreDownIsServiceUnavailable`: an unreachable store is 503 `service_unavailable`, never 401; counted in `gateway_store_errors_total{op="auth"}`; `/readyz` 503 `postgres unreachable`.
 - `TestSweeperCoversStoreTeams`: holds of teams that exist only in Postgres are swept.
 - `TestPartitionJobCountsStoreErrors`: a failed partition run is counted in `gateway_store_errors_total{op="partitions"}`; without a store the job returns at once.
 
@@ -93,6 +93,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 `reconcile_test.go` (store harness):
 
+- `TestNotReadyUntilFirstReconcilePass`: `/readyz` is 503 before any pass and after a failed one (Redis down); the pass is retried, and the replica turns ready only once the ledger's spend is back in Redis.
 - `TestReconcileRestoresSpendAndNeverLowersIt`: after Redis loses the month, a pass restores the ledger total (`gateway_budget_spend_restored_total`, negative drift) and the budget rejects again; once the ledger catches up the next pass raises to it; spend above the ledger is never lowered.
 
 `redis_test.go` (miniredis closed mid-test):
