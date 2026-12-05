@@ -18,7 +18,7 @@ The Postgres control plane and usage ledger, used when `store: postgres`: teams,
 2. **Only hashes are stored.** `PrincipalByHash` is the only lookup; it ignores revoked keys and returns `auth.ErrUnauthorized` when nothing matches.
 3. **A usage row needs a partition.** `EnsurePartitions` creates this month's and next month's under a transaction advisory lock, so replicas racing at startup do not collide. `cmd/gateway` runs it at startup and `Gateway.MaintainPartitions` every hour, so the next month always exists before it starts.
 4. **`created_at` is when the request arrived**, which is also when its budget hold was taken, so a month's ledger sum matches the Redis month it was charged to.
-5. **Seeding upserts by ID.** `Seed` writes the config file's teams and keys in one transaction on every start: their limits and hashes follow the file, but `revoked_at` is never touched, so a revoked seed key stays revoked.
+5. **YAML is a first-boot seed in postgres mode.** On every start `Seed` inserts, in one transaction, the config file's teams and keys whose IDs are not in Postgres yet, and leaves existing rows alone. Admin changes (PATCHed limits, revocations) survive restarts; editing a team or key that already exists in the file changes nothing, so use the admin API. A file key whose hash belongs to another key ID fails startup with `ErrConflict`.
 6. **Errors carry their kind.** Unique violations are `ErrConflict`, foreign-key violations and missing rows are `ErrNotFound`.
 
 ## Tests
@@ -28,6 +28,6 @@ The Postgres control plane and usage ledger, used when `store: postgres`: teams,
 - `TestMigrateIsIdempotent`
 - `TestTeamsCreateListUpdate`: conflict, check constraint, partial patch, not found.
 - `TestKeyLookupAndRevocation`: lookup joins team limits; unknown and revoked hashes are `ErrUnauthorized`; revoking twice keeps the first time.
-- `TestSeedUpsertsByIDAndKeepsRevocations`
+- `TestSeedInsertsOnlyWhatIsAbsent`: reseeding keeps PATCHed limits, budgets, allowlists and revocations, and adds keys new to the file.
 - `TestUsageInsertSummaryAndMonthSpend`: COPY insert, group by model and day, half-open range, month sums.
 - `TestEnsurePartitionsCoversThisAndNextMonth`, `TestConcurrentEnsurePartitions`

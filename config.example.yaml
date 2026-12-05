@@ -25,8 +25,9 @@ redis:
   failure_mode: fail_open # or fail_closed
 
 # Where teams and keys live. config (default): the teams below, no usage ledger,
-# no /admin. postgres: Postgres at $DATABASE_URL with the teams below seeded
-# into it, a usage ledger, and /admin when $GATEWAY_ADMIN_TOKEN is set.
+# no /admin. postgres: Postgres at $DATABASE_URL with the teams below as a
+# first-boot seed (only IDs not yet there are inserted), a usage ledger, and
+# /admin when $GATEWAY_ADMIN_TOKEN is set.
 store: config
 # postgres:
 #   url_env: DATABASE_URL

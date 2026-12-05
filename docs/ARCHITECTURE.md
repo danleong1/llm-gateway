@@ -33,7 +33,7 @@ How a chat request moves through the gateway, which package does what, and which
 
 | Package | Responsibility |
 |---|---|
-| `cmd/gateway` | Loads config, starts tracing, connects Redis. With `store: postgres` it also opens Postgres (`$DATABASE_URL`), migrates, creates usage partitions and seeds the config file's teams and keys. Runs the hold sweeper, and with a store the ledger writer, budget reconciler and partition job; serves; drains on SIGTERM (30s), then stops the jobs, flushes the ledger and closes Postgres and Redis, in that order. Flag: `-config`; env `GATEWAY_ADMIN_TOKEN` enables `/admin`. |
+| `cmd/gateway` | Loads config, starts tracing, connects Redis. With `store: postgres` it also opens Postgres (`$DATABASE_URL`), migrates, creates usage partitions and inserts the config file's teams and keys that are not there yet (a first-boot seed; existing rows are never overwritten). Runs the hold sweeper, and with a store the ledger writer, budget reconciler and partition job; serves; drains on SIGTERM (30s), then stops the jobs, flushes the ledger and closes Postgres and Redis, in that order. Flag: `-config`; env `GATEWAY_ADMIN_TOKEN` enables `/admin`. |
 | `cmd/mock-provider` | OpenAI-compatible fake with runtime faults at `/admin/faults`. Flag: `-addr` (default `:9000`). |
 | `cmd/gwctl` | `genkey` and `hash <key>`; `team create\|list`, `key create\|revoke`, `usage` against the admin API (`-url`/`GATEWAY_URL`, `-token`/`GATEWAY_ADMIN_TOKEN`). |
 | `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |

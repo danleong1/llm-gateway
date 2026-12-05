@@ -25,8 +25,8 @@ redis:
   addr: redis:6379
   failure_mode: fail_open
 
-# Teams, keys and the usage ledger live in Postgres ($DATABASE_URL); the teams
-# below are seeded into it on startup.
+# Teams, keys and the usage ledger live in Postgres ($DATABASE_URL). The teams
+# below are a first-boot seed: only IDs not yet in Postgres are inserted.
 store: postgres
 
 routes:

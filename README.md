@@ -127,7 +127,7 @@ teams:
 
 ### Admin API
 
-With `store: postgres`, teams, keys and a usage ledger live in Postgres, and the teams in the YAML file are seeded into it on startup. Setting `GATEWAY_ADMIN_TOKEN` enables `/admin` for managing them without a restart; `gwctl` is its client:
+With `store: postgres`, teams, keys and a usage ledger live in Postgres, and the YAML file is a first-boot seed: teams and keys whose IDs are not in Postgres yet are inserted on startup, and existing rows (with their admin changes) are left alone. Setting `GATEWAY_ADMIN_TOKEN` enables `/admin` for managing them without a restart; `gwctl` is its client:
 
 ```bash
 export GATEWAY_ADMIN_TOKEN=gw-dev-admin   # the compose stack's dev-only token

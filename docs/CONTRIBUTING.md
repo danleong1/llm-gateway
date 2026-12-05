@@ -42,7 +42,7 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 Local dev keys (hashes in both config files): `gw-dev-search`, `gw-dev-support`.
 
-The compose gateway runs with `store: postgres`: teams, keys and the usage ledger are in Postgres, and the teams in `deploy/gateway.yaml` are seeded into it (upsert by ID) on every start, so the dev keys keep working. Its admin token is `gw-dev-admin`, set in `deploy/docker-compose.yml`. It is for this local stack only; never reuse it anywhere else.
+The compose gateway runs with `store: postgres`: teams, keys and the usage ledger are in Postgres, and the teams in `deploy/gateway.yaml` are seeded into it on every start, so the dev and load-test keys keep working. YAML is a first-boot seed in postgres mode: only teams and keys whose IDs are absent are inserted, so admin changes survive restarts, and editing an existing team in the file has no effect (change it with `PATCH /admin/teams/{id}`, or drop the `pgdata` volume to start over). Its admin token is `gw-dev-admin`, set in `deploy/docker-compose.yml`. It is for this local stack only; never reuse it anywhere else.
 
 ### Gateway on the host
 

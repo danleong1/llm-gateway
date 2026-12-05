@@ -129,7 +129,9 @@ func TestKeyLookupAndRevocation(t *testing.T) {
 	}
 }
 
-func TestSeedUpsertsByIDAndKeepsRevocations(t *testing.T) {
+// The config file is a first-boot seed: reseeding adds what is new by ID and
+// never overwrites admin changes, so PATCHed limits and revocations survive.
+func TestSeedInsertsOnlyWhatIsAbsent(t *testing.T) {
 	s := storetest.New(t)
 	ctx := context.Background()
 	cfg, err := config.Parse([]byte(`
@@ -147,23 +149,41 @@ teams:
 	if err := s.Seed(ctx, cfg.Teams); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.RevokeKey(ctx, "support-dev"); err != nil {
-		t.Fatal(err)
-	}
-	cfg.Teams[0].RPM = 120
-	if err := s.Seed(ctx, cfg.Teams); err != nil {
-		t.Fatalf("second seed: %v", err)
-	}
-
 	p, err := s.PrincipalByHash(ctx, auth.HashKey("gw-dev-search"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Team.RPM != 120 || p.Team.MonthlyBudgetMicros != 1_500_000 || !slices.Equal(p.Key.Models, []string{"local"}) {
-		t.Errorf("seeded principal = %+v %+v", p.Team, p.Key)
+	if p.Team.RPM != 60 || p.Team.MonthlyBudgetMicros != 1_500_000 || !slices.Equal(p.Key.Models, []string{"local"}) {
+		t.Errorf("first seed: %+v %+v", p.Team, p.Key)
+	}
+
+	rpm := 90
+	if _, err := s.UpdateTeam(ctx, "search", store.TeamPatch{RPM: &rpm}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RevokeKey(ctx, "support-dev"); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Teams[0].RPM = 120
+	cfg.Teams[0].MonthlyBudgetMicros = 9_000_000
+	cfg.Teams[0].Keys[0].Models = nil
+	cfg.Teams[0].Keys = append(cfg.Teams[0].Keys, config.Key{ID: "search-new", Hash: auth.HashKey("gw-dev-search-new")})
+	if err := s.Seed(ctx, cfg.Teams); err != nil {
+		t.Fatalf("second seed: %v", err)
+	}
+
+	p, err = s.PrincipalByHash(ctx, auth.HashKey("gw-dev-search"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Team.RPM != 90 || p.Team.MonthlyBudgetMicros != 1_500_000 || !slices.Equal(p.Key.Models, []string{"local"}) {
+		t.Errorf("reseeding overwrote existing rows: %+v %+v, want rpm 90 (PATCHed), budget 1500000, models [local]", p.Team, p.Key)
 	}
 	if _, err := s.PrincipalByHash(ctx, auth.HashKey("gw-dev-support")); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Errorf("reseeding un-revoked a key: err = %v", err)
+	}
+	if _, err := s.PrincipalByHash(ctx, auth.HashKey("gw-dev-search-new")); err != nil {
+		t.Errorf("a key new to the file was not seeded: %v", err)
 	}
 	teams, err := s.ListTeams(ctx)
 	if err != nil || len(teams) != 2 {
