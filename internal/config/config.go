@@ -64,14 +64,16 @@ type Team struct {
 	RPM int    `yaml:"rpm"` // requests per minute; 0 = unlimited
 	TPM int    `yaml:"tpm"` // tokens per minute; 0 = unlimited
 
-	MonthlyBudgetUSD float64 `yaml:"monthly_budget_usd"` // 0 = unlimited
-	SoftLimitPct     int     `yaml:"soft_limit_pct"`     // warn once spend passes this share
+	MonthlyBudgetUSD    float64 `yaml:"monthly_budget_usd"` // 0 = unlimited; Parse converts it to MonthlyBudgetMicros
+	MonthlyBudgetMicros int64   `yaml:"-"`                  // the limit admission enforces; set directly by the store
+	SoftLimitPct        int     `yaml:"soft_limit_pct"`     // warn once spend passes this share
 
 	Keys []Key `yaml:"keys"`
 }
 
-// BudgetMicros is the monthly budget in micro-dollars.
-func (t *Team) BudgetMicros() int64 { return int64(math.Round(t.MonthlyBudgetUSD * 1_000_000)) }
+// usdToMicros converts a configured dollar amount to micro-dollars, rounding
+// so that cents convert exactly.
+func usdToMicros(usd float64) int64 { return int64(math.Round(usd * 1_000_000)) }
 
 // Key is a virtual API key. Only its SHA-256 hash is stored.
 type Key struct {
@@ -131,6 +133,9 @@ func Parse(raw []byte) (*Config, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	for i := range c.Teams {
+		c.Teams[i].MonthlyBudgetMicros = usdToMicros(c.Teams[i].MonthlyBudgetUSD)
 	}
 	c.applyDefaults()
 	if err := c.validate(); err != nil {

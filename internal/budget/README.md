@@ -13,7 +13,7 @@ The estimate to hold is decided outside this package, by `estCostMicros` in `int
 
 ## Invariants
 
-1. **Money is `int64` micro-dollars** (1 USD = 1,000,000). Never floats. The only float conversions are `Team.BudgetMicros` at config load and the `gateway_cost_usd_total` metric.
+1. **Money is `int64` micro-dollars** (1 USD = 1,000,000). Never floats. The only float conversions are `monthly_budget_usd` → `Team.MonthlyBudgetMicros` in `config.Parse`, the USD metrics and the 402 message. Postgres stores `BIGINT` micro-dollars and the store sets `MonthlyBudgetMicros` directly.
 2. **Admit only if `spent + reserved + estimate <= limit`.** The check and the increment of `reserved` happen in one Lua script (`reserveSrc`), so concurrent requests cannot collectively overspend.
 3. **A limit of 0 means unlimited.** The hold is still taken and spend is still tracked.
 4. **Every `Reservation` is settled exactly once.** `settle` in the gateway is the only caller of `Monthly.Settle`, and it runs on every path after a hold succeeds, including client disconnects and failed forwards (cost 0).

@@ -63,7 +63,7 @@ Each of those packages has a nested `CLAUDE.md` that points at its README.
 
 One line each. The docs above hold the details.
 
-1. **Money is `int64` micro-dollars** → Never floats for spend, holds or limits. Convert only at the edges (`Team.BudgetMicros`, the cost metric).
+1. **Money is `int64` micro-dollars** → Never floats for spend, holds or limits. Convert only at the edges (`monthly_budget_usd` → `Team.MonthlyBudgetMicros` in `config.Parse`, the cost metrics).
 2. **Metric labels are bounded by config** → Teams, targets, routes, status codes, fixed enums. Never a key ID, request ID or user.
 3. **Never log prompts, completions or keys** → Keys exist only as `sha256:` hashes (`auth.HashKey`). Logging a key ID is fine.
 4. **Client errors are OpenAI-shaped** → Write them with `openai.WriteError`. After a stream commits, use the in-band SSE error event (`writeStreamError`).

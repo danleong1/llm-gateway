@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -136,9 +137,12 @@ func TestBudgetMicrosIsExact(t *testing.T) {
 		usd  float64
 		want int64
 	}{{0, 0}, {0.05, 50_000}, {2.01, 2_010_000}, {4.35, 4_350_000}, {1000.07, 1_000_070_000}} {
-		team := Team{MonthlyBudgetUSD: tc.usd}
-		if got := team.BudgetMicros(); got != tc.want {
-			t.Errorf("BudgetMicros(%v) = %d, want %d", tc.usd, got, tc.want)
+		c, err := Parse(fmt.Appendf(nil, "teams: [{id: t, monthly_budget_usd: %v}]", tc.usd))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.Teams[0].MonthlyBudgetMicros; got != tc.want {
+			t.Errorf("MonthlyBudgetMicros for $%v = %d, want %d", tc.usd, got, tc.want)
 		}
 	}
 }
