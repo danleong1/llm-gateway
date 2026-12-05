@@ -6,7 +6,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 | File | Holds |
 |---|---|
-| `gateway.go` | `New` (builds every allowed target and its breaker), `Handler`, `serveReady`, `serveModels`, `resolve`, `newBreaker` |
+| `gateway.go` | `New` (builds every allowed target and its breaker, and the authenticator: config map or cached store lookup), `Handler`, `serveReady`, `authenticate`, `teamIDs`, `serveModels`, `resolve`, `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
 | `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
@@ -70,6 +70,12 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestClientDisconnectCancelsUpstreamAndSettlesPartialOutput`: the client hangs up after the first chunk; the upstream sees its request cancelled and the hold settles at the estimated prompt plus the streamed output.
 - `TestStreamOutlastingClientWriteTimeoutCompletes`: a stream longer than `timeouts.client_write` completes while the client reads.
 - `TestClientThatStopsReadingIsCutOffAndSettles`: a connected client that stops reading is cut off after `timeouts.client_write`; the upstream is cancelled and the hold settles.
+
+`store_test.go` (`newStoreHarness`: `store: postgres`, YAML teams seeded into a fresh Postgres from `storetest`; skipped without Docker):
+
+- `TestKeysAndLimitsComeFromStore`: seeded and store-created keys authenticate; RPM and budget come from the store's team row.
+- `TestStoreDownIsServiceUnavailable`: an unreachable store is 503 `service_unavailable`, never 401; counted in `gateway_store_errors_total{op="auth"}`; `/readyz` 503.
+- `TestSweeperCoversStoreTeams`: holds of teams that exist only in Postgres are swept.
 
 `redis_test.go` (miniredis closed mid-test):
 

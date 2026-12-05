@@ -12,12 +12,12 @@ How a chat request moves through the gateway, which package does what, and which
 | `GET /v1/models` | `serveModels` (bearer key required; lists the route names and allowed `provider/model` targets that the key's allowlist permits) |
 | `GET /metrics` | `Metrics.Handler` (OpenMetrics, with exemplars) |
 | `GET /healthz` | always 200 |
-| `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`) |
+| `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`, and Postgres when it is the store) |
 
 `serveChat` (`internal/gateway/chat.go`) runs these steps in order. Any step that rejects writes an OpenAI-shaped error with `openai.WriteError` and returns.
 
 1. **Trace and observe.** Extract `traceparent`, start the `chat.completions` span, wrap the writer in `statusRecorder` and `deadlineWriter` (each write bounded by `timeouts.client_write`), and `defer observe(...)`. `observe` records request metrics, span attributes and one access-log line on every exit path.
-2. **Authenticate.** `auth.Authenticator.Authenticate` hashes the bearer key with `auth.HashKey` and looks up the `Principal` (team and key). 401 on failure.
+2. **Authenticate.** `Gateway.authenticate` calls `auth.Authenticator.Authenticate`, which hashes the bearer key with `auth.HashKey` and looks up the `Principal` (team and key): in the config file's teams, or with `store: postgres` in Postgres behind a per-replica cache (`postgres.key_cache_ttl`, at most 60s). 401 for a bad key; 503 `service_unavailable` when the store cannot be reached.
 3. **Parse.** Read at most `maxBodyBytes` and call `openai.ParseRequest`. 400 on failure.
 4. **Allow.** `Principal.Allows` checks the key's model allowlist. 403 on failure.
 5. **Resolve.** `Gateway.resolve` maps a route name to its target chain, or a `provider/model` string to one target if `config.Targets` allows it (a route target or a provider `models` entry). Each `target` carries its `router.Breaker`. 404 on failure.
@@ -54,7 +54,10 @@ One rule, one function. Extend the owner; do not write a second version.
 
 | Decision | Owner |
 |---|---|
-| Is this bearer key valid, and whose is it? | `auth.Authenticator.Authenticate` |
+| Is this bearer key valid, and whose is it? | `auth.Authenticator.Authenticate` (config map, or `Authenticator.lookup` → `store.PrincipalByHash`) |
+| How long a replica trusts a looked-up key | `auth.Authenticator.lookup`, TTL `postgres.key_cache_ttl` capped by `config.MaxKeyCacheTTL` |
+| 401 or 503 for a failed lookup | `Gateway.authenticate` |
+| Which teams exist (sweeper, reconciler) | `Gateway.teamIDs` |
 | How a key is hashed | `auth.HashKey` |
 | May this key use this model? | `auth.Principal.Allows` |
 | Which targets does a model name map to? | `Gateway.resolve` |

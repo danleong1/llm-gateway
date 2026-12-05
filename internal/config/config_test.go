@@ -29,6 +29,9 @@ func TestDefaults(t *testing.T) {
 	if want := (Budget{HoldTTL: 7*time.Minute + 34*time.Second, SweepInterval: 30 * time.Second}); c.Budget != want {
 		t.Errorf("budget = %+v, want %+v", c.Budget, want)
 	}
+	if want := (Postgres{URLEnv: "DATABASE_URL", KeyCacheTTL: 30 * time.Second}); c.Store != "config" || c.Postgres != want {
+		t.Errorf("store = %q, postgres = %+v, want config and %+v", c.Store, c.Postgres, want)
+	}
 }
 
 func TestHoldTTLDefaultFollowsRetriesAndTimeouts(t *testing.T) {
@@ -88,6 +91,8 @@ func TestValidationErrors(t *testing.T) {
 		{"pricing for unknown provider", providers + `pricing: {b/x: {input: 1}}`, "pricing:"},
 		{"hold_ttl not above the longest request", `budget: {hold_ttl: 6m34s}`, "hold_ttl"},
 		{"negative sweep interval", `budget: {sweep_interval: -1s}`, "sweep_interval"},
+		{"unknown store", `store: mysql`, "store must be config or postgres"},
+		{"key cache longer than the revocation bound", `postgres: {key_cache_ttl: 61s}`, "key_cache_ttl"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))

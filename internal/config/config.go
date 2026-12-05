@@ -25,6 +25,11 @@ type Config struct {
 	Budget    Budget                    `yaml:"budget"`
 	Pricing   pricing.Table             `yaml:"pricing"` // keyed by "provider/model"
 
+	// Store is where teams and keys live: "config" (this file only) or
+	// "postgres" (seeded from this file, managed with the admin API).
+	Store    string   `yaml:"store"`
+	Postgres Postgres `yaml:"postgres"`
+
 	Retry          Retry          `yaml:"retry"`
 	CircuitBreaker CircuitBreaker `yaml:"circuit_breaker"`
 }
@@ -57,6 +62,19 @@ type Budget struct {
 	HoldTTL       time.Duration `yaml:"hold_ttl"`       // unsettled holds are released after this; must exceed MaxRequestDuration
 	SweepInterval time.Duration `yaml:"sweep_interval"` // how often each replica releases expired holds
 }
+
+// Postgres configures the store when store is "postgres".
+type Postgres struct {
+	URLEnv      string        `yaml:"url_env"`       // environment variable holding the connection URL
+	KeyCacheTTL time.Duration `yaml:"key_cache_ttl"` // how long a replica trusts a looked-up key; at most MaxKeyCacheTTL
+}
+
+// MaxKeyCacheTTL bounds key_cache_ttl, and so how long a revoked key can
+// still be used on a replica that did not revoke it.
+const MaxKeyCacheTTL = 60 * time.Second
+
+// URL reads the Postgres connection URL from the environment variable named in config.
+func (p Postgres) URL() string { return os.Getenv(p.URLEnv) }
 
 // Team owns API keys. Its limits are shared by all of its keys.
 type Team struct {
@@ -176,6 +194,9 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.Timeouts.ClientWrite, 30*time.Second)
 	setDefault(&c.Budget.HoldTTL, c.MaxRequestDuration()+time.Minute)
 	setDefault(&c.Budget.SweepInterval, 30*time.Second)
+	setDefault(&c.Store, "config")
+	setDefault(&c.Postgres.URLEnv, "DATABASE_URL")
+	setDefault(&c.Postgres.KeyCacheTTL, 30*time.Second)
 }
 
 // MaxRequestDuration is the longest a request can spend forwarding: every
@@ -213,6 +234,12 @@ func (c *Config) validate() error {
 	}
 	if c.Budget.SweepInterval < 0 {
 		return fmt.Errorf("budget.sweep_interval must be positive")
+	}
+	if c.Store != "config" && c.Store != "postgres" {
+		return fmt.Errorf("store must be config or postgres")
+	}
+	if c.Postgres.KeyCacheTTL < 0 || c.Postgres.KeyCacheTTL > MaxKeyCacheTTL {
+		return fmt.Errorf("postgres.key_cache_ttl must be between 0 and %s, so revocations take effect within it", MaxKeyCacheTTL)
 	}
 	seen := map[string]bool{}
 	for _, t := range c.Teams {

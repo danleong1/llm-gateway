@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,23 +14,39 @@ import (
 	"github.com/danleong1/llm-gateway/internal/auth"
 	"github.com/danleong1/llm-gateway/internal/config"
 	"github.com/danleong1/llm-gateway/internal/openai"
+	"github.com/danleong1/llm-gateway/internal/store"
+	"github.com/danleong1/llm-gateway/internal/store/storetest"
 	"github.com/redis/go-redis/v9"
 )
 
 const testKey = "gw-test-key"
 
-// harness is a gateway wired to fake upstreams and an in-memory Redis.
+// harness is a gateway wired to fake upstreams and an in-memory Redis, and
+// optionally to a real Postgres store.
 type harness struct {
 	t   *testing.T
 	gw  *Gateway
 	srv *httptest.Server
 	mr  *miniredis.Miniredis
+	st  *store.Store // nil unless built by newStoreHarness
 }
 
 // newHarness builds a gateway from YAML. "{{upstream:NAME}}" placeholders are
 // replaced with the URL of the matching fake upstream, and the test team's key
 // hash is filled in.
 func newHarness(t *testing.T, yaml string, upstreams map[string]http.Handler) *harness {
+	t.Helper()
+	return buildHarness(t, yaml, upstreams, nil)
+}
+
+// newStoreHarness is newHarness with store: postgres: the YAML teams are
+// seeded into a fresh database and keys are looked up there.
+func newStoreHarness(t *testing.T, yaml string, upstreams map[string]http.Handler) *harness {
+	t.Helper()
+	return buildHarness(t, yaml, upstreams, storetest.New(t))
+}
+
+func buildHarness(t *testing.T, yaml string, upstreams map[string]http.Handler, st *store.Store) *harness {
 	t.Helper()
 	for name, h := range upstreams {
 		s := httptest.NewServer(h)
@@ -45,19 +62,31 @@ func newHarness(t *testing.T, yaml string, upstreams map[string]http.Handler) *h
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
 
-	gw, err := New(cfg, Options{Redis: rdb, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	opts := Options{Redis: rdb, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if st != nil {
+		if err := st.Seed(context.Background(), cfg.Teams); err != nil {
+			t.Fatal(err)
+		}
+		opts.Store = st
+	}
+	gw, err := New(cfg, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(gw.Handler())
 	t.Cleanup(srv.Close)
-	return &harness{t: t, gw: gw, srv: srv, mr: mr}
+	return &harness{t: t, gw: gw, srv: srv, mr: mr, st: st}
 }
 
 func (h *harness) post(body string) (*http.Response, string) {
 	h.t.Helper()
+	return h.postAs(testKey, body)
+}
+
+func (h *harness) postAs(key, body string) (*http.Response, string) {
+	h.t.Helper()
 	req, _ := http.NewRequest("POST", h.srv.URL+"/v1/chat/completions", strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+testKey)
+	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		h.t.Fatal(err)

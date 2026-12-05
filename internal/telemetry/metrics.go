@@ -33,6 +33,7 @@ type Metrics struct {
 	HoldsSwept      *prometheus.CounterVec   // team
 	CircuitState    *prometheus.GaugeVec     // target
 	RedisErrors     *prometheus.CounterVec   // op
+	StoreErrors     *prometheus.CounterVec   // op
 	Inflight        prometheus.Gauge
 }
 
@@ -57,6 +58,7 @@ func NewMetrics() *Metrics {
 		HoldsSwept:      f.counter("gateway_budget_holds_swept_total", "Expired budget holds released because their request never settled.", "team"),
 		CircuitState:    f.gauge("gateway_circuit_state", "Circuit breaker state: 0 closed, 1 open, 2 half-open.", "target"),
 		RedisErrors:     f.counter("gateway_redis_errors_total", "Redis failures, handled by the configured failure mode.", "op"),
+		StoreErrors:     f.counter("gateway_store_errors_total", "Postgres failures outside the admin API and the ledger writer.", "op"),
 		Inflight:        f.plainGauge("gateway_inflight_requests", "Requests currently being served."),
 	}
 }
