@@ -15,7 +15,7 @@ func TestDefaults(t *testing.T) {
 	if c.Listen != ":8080" || c.Redis.FailureMode != "fail_open" || c.Defaults.MaxTokens != 1024 {
 		t.Errorf("listen %q, failure_mode %q, max_tokens %d", c.Listen, c.Redis.FailureMode, c.Defaults.MaxTokens)
 	}
-	if want := (Timeouts{Connect: 2 * time.Second, FirstToken: 30 * time.Second, Total: 120 * time.Second}); c.Timeouts != want {
+	if want := (Timeouts{Connect: 2 * time.Second, FirstToken: 30 * time.Second, Total: 120 * time.Second, ClientWrite: 30 * time.Second}); c.Timeouts != want {
 		t.Errorf("timeouts = %+v, want %+v", c.Timeouts, want)
 	}
 	if want := (Retry{MaxAttempts: 3, BackoffBase: 100 * time.Millisecond, BackoffMax: 2 * time.Second, BudgetRatio: 0.2, BudgetBurst: 10}); c.Retry != want {
@@ -24,8 +24,8 @@ func TestDefaults(t *testing.T) {
 	if want := (CircuitBreaker{Window: 30 * time.Second, MinRequests: 10, FailureRate: 0.5, OpenDuration: 15 * time.Second, HalfOpenProbes: 2}); c.CircuitBreaker != want {
 		t.Errorf("circuit_breaker = %+v, want %+v", c.CircuitBreaker, want)
 	}
-	// 3 attempts × 120s + 2 backoffs × 2s, plus a minute.
-	if want := (Budget{HoldTTL: 7*time.Minute + 4*time.Second, SweepInterval: 30 * time.Second}); c.Budget != want {
+	// 3 attempts × 120s + 2 backoffs × 2s + a 30s client write, plus a minute.
+	if want := (Budget{HoldTTL: 7*time.Minute + 34*time.Second, SweepInterval: 30 * time.Second}); c.Budget != want {
 		t.Errorf("budget = %+v, want %+v", c.Budget, want)
 	}
 }
@@ -33,16 +33,16 @@ func TestDefaults(t *testing.T) {
 func TestHoldTTLDefaultFollowsRetriesAndTimeouts(t *testing.T) {
 	c, err := Parse([]byte(`
 retry: {max_attempts: 2, backoff_max: 5s}
-timeouts: {total: 10s}
+timeouts: {total: 10s, client_write: 3s}
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.MaxRequestDuration() != 25*time.Second {
-		t.Errorf("MaxRequestDuration = %s, want 25s (2 × 10s + 5s)", c.MaxRequestDuration())
+	if c.MaxRequestDuration() != 28*time.Second {
+		t.Errorf("MaxRequestDuration = %s, want 28s (2 × 10s + 5s + 3s)", c.MaxRequestDuration())
 	}
-	if c.Budget.HoldTTL != 85*time.Second {
-		t.Errorf("hold_ttl = %s, want 1m25s", c.Budget.HoldTTL)
+	if c.Budget.HoldTTL != 88*time.Second {
+		t.Errorf("hold_ttl = %s, want 1m28s", c.Budget.HoldTTL)
 	}
 }
 
@@ -85,7 +85,7 @@ func TestValidationErrors(t *testing.T) {
 		{"target without model", providers + `routes: {m: {targets: [a]}}`, "must be provider/model"},
 		{"target with unknown provider", providers + `routes: {m: {targets: [b/x]}}`, `unknown provider "b"`},
 		{"pricing for unknown provider", providers + `pricing: {b/x: {input: 1}}`, "pricing:"},
-		{"hold_ttl not above the longest request", `budget: {hold_ttl: 6m4s}`, "hold_ttl"},
+		{"hold_ttl not above the longest request", `budget: {hold_ttl: 6m34s}`, "hold_ttl"},
 		{"negative sweep interval", `budget: {sweep_interval: -1s}`, "sweep_interval"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

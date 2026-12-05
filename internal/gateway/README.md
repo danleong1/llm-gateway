@@ -9,7 +9,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 | `gateway.go` | `New` (builds every allowed target and its breaker), `Handler`, `serveReady`, `serveModels`, `resolve`, `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
-| `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers |
+| `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
 | `holds.go` | `SweepHolds`, the periodic release of expired budget holds |
 
@@ -33,6 +33,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 5. **A stream commits on its first chunk.** `tryStream` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
 6. **A client disconnect is final.** The request context cancels the upstream call; `classify` returns `errClientGone`; no further attempts, and the breaker records success. A stream settles with the output produced so far (`result.tokens`).
 7. **Each attempt is bounded by `timeouts.total`.** Attempt latency and outcome for streams are measured to the first token.
+8. **Each write to the client is bounded by `timeouts.client_write`.** `serveChat` wraps the writer in `deadlineWriter`, which refreshes the connection's write deadline before every write and flush. A client that stays connected but stops reading fails a write, which cancels the request context: from there it is a client disconnect (6), so the request settles well before `budget.hold_ttl`. The bound is per write, so long streams to a reading client are unaffected.
 
 ## Observability invariants
 
@@ -66,6 +67,8 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 `disconnect_test.go`:
 
 - `TestClientDisconnectCancelsUpstreamAndSettlesPartialOutput`: the client hangs up after the first chunk; the upstream sees its request cancelled and the hold settles at the estimated prompt plus the streamed output.
+- `TestStreamOutlastingClientWriteTimeoutCompletes`: a stream longer than `timeouts.client_write` completes while the client reads.
+- `TestClientThatStopsReadingIsCutOffAndSettles`: a connected client that stops reading is cut off after `timeouts.client_write`; the upstream is cancelled and the hold settles.
 
 `redis_test.go` (miniredis closed mid-test):
 

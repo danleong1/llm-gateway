@@ -309,6 +309,32 @@ func flush(f http.Flusher) {
 	}
 }
 
+// deadlineWriter gives each write and flush to the client timeouts.client_write
+// to finish. A client that stops reading then fails a write, which cancels the
+// request context, so the handler returns and settles instead of blocking past
+// budget.hold_ttl. Streams of any length still work while the client reads.
+type deadlineWriter struct {
+	http.ResponseWriter
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func newDeadlineWriter(w http.ResponseWriter, timeout time.Duration) *deadlineWriter {
+	return &deadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w), timeout: timeout}
+}
+
+func (d *deadlineWriter) Write(b []byte) (int, error) {
+	_ = d.rc.SetWriteDeadline(time.Now().Add(d.timeout))
+	return d.ResponseWriter.Write(b)
+}
+
+func (d *deadlineWriter) Flush() {
+	_ = d.rc.SetWriteDeadline(time.Now().Add(d.timeout))
+	_ = d.rc.Flush()
+}
+
+func (d *deadlineWriter) Unwrap() http.ResponseWriter { return d.ResponseWriter }
+
 // writeUpstreamError passes a non-retryable upstream client error (4xx) through
 // with its status, and a request the adapter rejected with its own error type;
 // anything else becomes a 502.

@@ -24,7 +24,7 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request) {
 	defer span.End()
 
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-	w = rec
+	w = newDeadlineWriter(rec, g.cfg.Timeouts.ClientWrite)
 	w.Header().Set("X-Gateway-Request-Id", rl.id)
 	if sc := span.SpanContext(); sc.IsValid() {
 		w.Header().Set("X-Gateway-Trace-Id", sc.TraceID().String())

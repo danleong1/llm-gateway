@@ -16,7 +16,7 @@ How a chat request moves through the gateway, which package does what, and which
 
 `serveChat` (`internal/gateway/chat.go`) runs these steps in order. Any step that rejects writes an OpenAI-shaped error with `openai.WriteError` and returns.
 
-1. **Trace and observe.** Extract `traceparent`, start the `chat.completions` span, wrap the writer in `statusRecorder`, and `defer observe(...)`. `observe` records request metrics, span attributes and one access-log line on every exit path.
+1. **Trace and observe.** Extract `traceparent`, start the `chat.completions` span, wrap the writer in `statusRecorder` and `deadlineWriter` (each write bounded by `timeouts.client_write`), and `defer observe(...)`. `observe` records request metrics, span attributes and one access-log line on every exit path.
 2. **Authenticate.** `auth.Authenticator.Authenticate` hashes the bearer key with `auth.HashKey` and looks up the `Principal` (team and key). 401 on failure.
 3. **Parse.** Read at most `maxBodyBytes` and call `openai.ParseRequest`. 400 on failure.
 4. **Allow.** `Principal.Allows` checks the key's model allowlist. 403 on failure.
@@ -79,6 +79,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | Did the target fail? | `router.Breaker.Record` |
 | Is an error retryable? | `classify`, on top of `providers.IsRetryable` and `providers.RetryableStatus` |
 | When a stream commits to a target | `tryStream` (first chunk received before `timeouts.first_token`) |
+| How long one write to the client may block | `deadlineWriter` (`timeouts.client_write`) |
 | Client-facing error body | `openai.WriteError`; in-band after commit: `writeStreamError` |
 | Upstream 4xx pass-through, adapter rejections | `writeUpstreamError` |
 | Metrics, span attributes, access log for a request | `observe` |
