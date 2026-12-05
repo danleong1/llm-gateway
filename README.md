@@ -135,7 +135,7 @@ teams:
 
 ## Observability
 
-- **Metrics:** requests by status, latency, time to first token, upstream attempts by outcome, failovers, tokens and cost by team and target, rate-limit and budget rejections, budget utilization, circuit state, Redis errors.
+- **Metrics:** requests by status, latency, time to first token, upstream attempts by outcome, failovers, tokens and cost by team and target, rate-limit and budget rejections, budget utilization, orphaned budget holds released, circuit state, Redis errors.
 - **Traces:** one span per request, with child spans for admission, every upstream attempt (`gen_ai.*` attributes) and settlement. Incoming `traceparent` headers are honored.
 - **Alerts:** multi-window burn-rate alerts for a 99.5% availability SLO, an alert when a circuit stays open, and a near-budget alert.
 - **Logs:** one JSON access line per request with IDs, tokens and cost. Prompts and completions are never logged.
