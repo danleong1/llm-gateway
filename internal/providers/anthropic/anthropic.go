@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -170,7 +171,8 @@ func (p *Provider) post(ctx context.Context, body any) (*http.Response, error) {
 }
 
 func (p *Provider) withName(err error) error {
-	if pe, ok := err.(*providers.Error); ok && pe.Provider == "" {
+	var pe *providers.Error
+	if errors.As(err, &pe) && pe.Provider == "" {
 		pe.Provider = p.name
 	}
 	return err
@@ -252,7 +254,7 @@ func (s *stream) Next() (*providers.Chunk, error) {
 	}
 	for {
 		_, data, err := s.sse.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil, &providers.Error{Provider: s.name, Message: "stream ended before message_stop", Retryable: true}
 		}
 		if err != nil {

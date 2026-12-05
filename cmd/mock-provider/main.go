@@ -125,7 +125,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	fl, _ := w.(http.Flusher)
 	send := func(v any) {
 		b, _ := json.Marshal(v)
-		fmt.Fprintf(w, "data: %s\n\n", b)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
 		if fl != nil {
 			fl.Flush()
 		}
@@ -147,7 +147,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 			// Simulate a dropped connection mid-stream.
 			if hj, ok := w.(http.Hijacker); ok {
 				if conn, _, err := hj.Hijack(); err == nil {
-					conn.Close()
+					_ = conn.Close()
 				}
 			}
 			return
@@ -164,7 +164,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	send(chunk(map[string]string{}, "stop"))
 	send(map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": req.Model, "choices": []any{}, "usage": usage})
-	fmt.Fprint(w, "data: [DONE]\n\n")
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 }
 
 func sleep(r *http.Request, ms int) {

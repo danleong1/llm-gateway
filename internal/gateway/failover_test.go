@@ -20,7 +20,7 @@ func counting(n *atomic.Int64, h http.Handler) http.Handler {
 func failing(status int) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
-		io.WriteString(w, `{"error":{"message":"boom"}}`)
+		_, _ = io.WriteString(w, `{"error":{"message":"boom"}}`)
 	})
 }
 
@@ -91,7 +91,7 @@ func TestMidStreamFailureIsReportedInBand(t *testing.T) {
 	var bCalls atomic.Int64
 	dropping := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
 		// connection ends without [DONE]
 	})
 	h := newHarness(t, twoTargets, map[string]http.Handler{"a": dropping, "b": counting(&bCalls, okUpstream("from-b"))})

@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,7 +17,7 @@ func setup(t *testing.T) (*Limiter, *miniredis.Miniredis) {
 	mr := miniredis.RunT(t)
 	mr.SetTime(time.Unix(1_700_000_000, 0))
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { rdb.Close() })
+	t.Cleanup(func() { _ = rdb.Close() })
 	return New(rdb), mr
 }
 
@@ -90,7 +91,7 @@ func TestAdjustRefundsAndCharges(t *testing.T) {
 func TestCostAboveCapacity(t *testing.T) {
 	l, _ := setup(t)
 	_, err := l.Take(context.Background(), []Bucket{{Key: "k", Capacity: 10, Cost: 11}})
-	if err != ErrExceedsCapacity {
+	if !errors.Is(err, ErrExceedsCapacity) {
 		t.Fatalf("err = %v", err)
 	}
 }

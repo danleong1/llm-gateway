@@ -1,4 +1,4 @@
-.PHONY: build test vet run up down
+.PHONY: build test vet lint ci run up down
 
 build:
 	go build -o bin/ ./cmd/...
@@ -8,6 +8,11 @@ test:
 
 vet:
 	go vet ./...
+
+lint:
+	golangci-lint run ./...
+
+ci: vet lint test
 
 run:
 	go run ./cmd/gateway -config config.example.yaml
