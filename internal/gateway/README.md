@@ -31,7 +31,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 3. **Open breakers are skipped without an attempt.** If no attempt was made at all, the client gets 503 `no_healthy_providers` with `Retry-After`.
 4. **A non-stream response commits when it is written.** Nothing is written to the client until an attempt succeeds.
 5. **A stream commits on its first chunk.** `tryStream` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
-6. **A client disconnect is final.** `classify` returns `errClientGone`; no further attempts, and the breaker records success.
+6. **A client disconnect is final.** The request context cancels the upstream call; `classify` returns `errClientGone`; no further attempts, and the breaker records success. A stream settles with the output produced so far (`result.tokens`).
 7. **Each attempt is bounded by `timeouts.total`.** Attempt latency and outcome for streams are measured to the first token.
 
 ## Observability invariants
@@ -61,6 +61,10 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 `holds_test.go`:
 
 - `TestSweeperReleasesOrphanedHold`: a hold nobody settles is released after its TTL, counted in `gateway_budget_holds_swept_total`, and `SweepHolds` stops with its context.
+
+`disconnect_test.go`:
+
+- `TestClientDisconnectCancelsUpstreamAndSettlesPartialOutput`: the client hangs up after the first chunk; the upstream sees its request cancelled and the hold settles at the estimated prompt plus the streamed output.
 
 `redis_test.go` (miniredis closed mid-test):
 
