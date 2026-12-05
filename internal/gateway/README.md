@@ -16,12 +16,13 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 ## Admission invariants
 
 1. **Rate limits first, then budget.** If `holdBudget` rejects after `admitRate` charged, `admit` refunds the full token estimate.
-2. **One `Limiter.Take` per request** with every bucket from `rateBuckets`. Buckets with a limit of 0 are omitted.
-3. **The hold is the worst case:** estimated tokens priced at the most expensive target in the chain (`estCostMicros`).
-4. **`settle` runs after every admitted request,** on a context detached from the client, and settles the hold even when nothing was served (cost 0).
-5. **Redis errors during admission go through `redisDown`.** `fail_open` lets the request through unmetered; `fail_closed` returns 503. Both count `gateway_redis_errors_total`. Errors during `settle` are logged and counted only; a hold that could not be settled is released by the sweeper once it expires.
-6. Without Redis configured, `admit` is a no-op, no holds exist and `SweepHolds` returns at once.
-7. **The hold ID is the request ID** (`admission.requestID`), so a hold in Redis can be matched to its access-log line.
+2. **One `Limiter.Take` per request** with every bucket from `rateBuckets` (RPM buckets, then TPM). Buckets with a limit of 0 are omitted.
+3. **Rate-limit headers come from that `Take`.** `setRateLimitHeaders` sets `x-ratelimit-remaining-requests` and `x-ratelimit-remaining-tokens` to the least remaining across that dimension's buckets, on every admitted response. A 429 reports both as 0; it carries `Retry-After` only when waiting helps (not for `ErrExceedsCapacity`). A dimension with no limit gets no header.
+4. **The hold is the worst case:** estimated tokens priced at the most expensive target in the chain (`estCostMicros`).
+5. **`settle` runs after every admitted request,** on a context detached from the client, and settles the hold even when nothing was served (cost 0).
+6. **Redis errors during admission go through `redisDown`.** `fail_open` lets the request through unmetered; `fail_closed` returns 503. Both count `gateway_redis_errors_total`. Errors during `settle` are logged and counted only; a hold that could not be settled is released by the sweeper once it expires.
+7. Without Redis configured, `admit` is a no-op, no holds exist and `SweepHolds` returns at once.
+8. **The hold ID is the request ID** (`admission.requestID`), so a hold in Redis can be matched to its access-log line.
 
 ## Forwarding invariants
 
@@ -43,6 +44,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 `gateway_test.go` builds a real `Gateway` with `newHarness`: YAML config, `httptest` upstreams (`okUpstream`, `failing`, `counting`) and `miniredis`.
 
 - `TestRequiresAPIKey`, `TestRateLimitedPerKey`, `TestTPMReconciledWithActualUsage`, `TestBudgetHoldsAndSettles`, `TestMetricsExposed`
+- `TestRateLimitHeadersReportTightestBucket`, `TestRateLimitHeadersOmitUnlimitedDimension`, `TestRequestAboveTokenCapacityHasNoRetryAfter`
 
 `failover_test.go`:
 

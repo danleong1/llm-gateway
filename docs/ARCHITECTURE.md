@@ -22,7 +22,7 @@ How a chat request moves through the gateway, which package does what, and which
 4. **Allow.** `Principal.Allows` checks the key's model allowlist. 403 on failure.
 5. **Resolve.** `Gateway.resolve` maps a route name to its target chain, or a `provider/model` string to one target. Each `target` carries its `router.Breaker`. 404 on failure.
 6. **Admit.** `admit` (`internal/gateway/admission.go`), skipped when Redis is not configured:
-   - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`. 429 on rejection.
+   - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`, and `setRateLimitHeaders` reports what is left. 429 on rejection.
    - `holdBudget` reserves `estCostMicros` with `budget.Monthly.Reserve`. 402 on rejection, and `admit` refunds the TPM charge.
    - Redis errors in either step go to `redisDown`, which applies `redis.failure_mode`.
 7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`. Per attempt: spend a retry with `RetryBudget.TryRetry` (after the first), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then call `tryComplete` or `tryStream`. A committed attempt returns; otherwise `classify` decides whether to try again.
@@ -62,6 +62,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | Output token cap | `openai.Request.MaxOutputTokens`, falling back to `defaults.max_tokens` in `serveChat` |
 | Which buckets a request draws from, and their keys | `rateBuckets` |
 | All-or-none bucket charge | `ratelimit.Limiter.Take` (`take.lua`) |
+| `x-ratelimit-remaining-*` headers | `setRateLimitHeaders`, from the `Take` decision |
 | TPM reconciliation | `refundTokens` → `ratelimit.Limiter.Adjust` (`adjust.lua`) |
 | Worst-case cost to hold | `Gateway.estCostMicros` |
 | Does the hold fit the budget? | `budget.Monthly.Reserve` |

@@ -29,6 +29,7 @@ Which buckets a request draws from is decided outside this package, by `rateBuck
 | Reconciliation | `adjust.lua` via `Limiter.Adjust` |
 | Refill rate | `Bucket.refillPerMs` (capacity per minute) |
 | Bucket list and key names | `rateBuckets` (gateway) |
+| `x-ratelimit-remaining-*` headers from `Decision.Remaining` | `setRateLimitHeaders` (gateway) |
 | TPM refund after a response | `refundTokens` (gateway) |
 
 ## Changing this package
