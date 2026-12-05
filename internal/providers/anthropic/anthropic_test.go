@@ -46,9 +46,9 @@ func TestTranslateRequest(t *testing.T) {
 		t.Errorf("system = %q", got.System)
 	}
 	want := []message{
-		{"user", "Hi\n\nthere"},
-		{"assistant", "Hello!"},
-		{"user", "Bye"},
+		{"user", []contentBlock{{Type: "text", Text: "Hi\n\nthere"}}},
+		{"assistant", []contentBlock{{Type: "text", Text: "Hello!"}}},
+		{"user", []contentBlock{{Type: "text", Text: "Bye"}}},
 	}
 	if !reflect.DeepEqual(got.Messages, want) {
 		t.Errorf("messages = %+v", got.Messages)
@@ -61,8 +61,8 @@ func TestTranslateRequest(t *testing.T) {
 	}
 }
 
-func TestTranslateRequestRejectsToolRole(t *testing.T) {
-	r := parse(t, `{"model":"m","messages":[{"role":"user","content":"x"},{"role":"tool","content":"y"}]}`)
+func TestTranslateRequestRejectsUnknownRole(t *testing.T) {
+	r := parse(t, `{"model":"m","messages":[{"role":"user","content":"x"},{"role":"function","name":"f","content":"y"}]}`)
 	_, err := translateRequest(r, "m", 100, false)
 	var pe *providers.Error
 	if !errors.As(err, &pe) || pe.Status != 400 || pe.Retryable {
@@ -194,5 +194,34 @@ func TestStreamErrorEvent(t *testing.T) {
 	_, err = st.Next()
 	if !providers.IsRetryable(err) {
 		t.Fatalf("overloaded_error should be retryable, got %v", err)
+	}
+}
+
+func TestTranslateRequestDropsEmptyTurns(t *testing.T) {
+	r := parse(t, `{"model":"m","messages":[{"role":"user","content":"a"},{"role":"assistant","content":""},{"role":"user","content":"b"}]}`)
+	got, err := translateRequest(r, "m", 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []message{{"user", []contentBlock{{Type: "text", Text: "a\n\nb"}}}}
+	if !reflect.DeepEqual(got.Messages, want) {
+		t.Errorf("messages = %+v", got.Messages)
+	}
+}
+
+func TestChatRejectsInvalidToolArgumentsBeforeCallingUpstream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("upstream must not be called")
+	}))
+	defer srv.Close()
+
+	p := New("anthropic", srv.URL, "k", srv.Client(), 256)
+	body := parse(t, `{"model":"m","tools":[{"type":"function","function":{"name":"f"}}],"messages":[
+		{"role":"user","content":"x"},
+		{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"not json"}}]}]}`)
+	_, err := p.Chat(context.Background(), &providers.Request{Model: "m", Body: body})
+	var pe *providers.Error
+	if !errors.As(err, &pe) || pe.Status != http.StatusBadRequest || pe.Retryable || pe.Provider != "anthropic" {
+		t.Fatalf("want non-retryable 400 from anthropic, got %v", err)
 	}
 }

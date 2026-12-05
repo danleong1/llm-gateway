@@ -1,0 +1,5 @@
+{
+  "status": 400,
+  "retryable": false,
+  "message": "tool call \"toolu_01\": arguments must be a JSON object: unexpected end of JSON input"
+}

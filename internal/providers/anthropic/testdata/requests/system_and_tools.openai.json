@@ -1,0 +1,13 @@
+{
+  "model": "smart",
+  "temperature": 0,
+  "tools": [
+    {"type": "function", "function": {"name": "get_time", "description": "Current UTC time"}},
+    {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}
+  ],
+  "messages": [
+    {"role": "system", "content": "You are terse."},
+    {"role": "developer", "content": "Use tools when unsure."},
+    {"role": "user", "content": "What time is it?"}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "model": "smart",
+  "tools": [
+    {"type": "custom", "custom": {"name": "grammar_check"}}
+  ],
+  "messages": [
+    {"role": "user", "content": "Hi"}
+  ]
+}

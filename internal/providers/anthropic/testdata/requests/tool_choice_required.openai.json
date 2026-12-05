@@ -1,0 +1,6 @@
+{
+  "model": "smart",
+  "tool_choice": "required",
+  "tools": [{"type": "function", "function": {"name": "get_time"}}],
+  "messages": [{"role": "user", "content": "Time?"}]
+}

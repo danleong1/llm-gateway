@@ -1,0 +1,5 @@
+{
+  "status": 400,
+  "retryable": false,
+  "message": "tool type \"custom\" is not supported by the anthropic adapter"
+}

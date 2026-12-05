@@ -36,25 +36,55 @@ func (p *Provider) Name() string { return p.name }
 // --- request translation ---
 
 type message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string         `json:"role"`
+	Content []contentBlock `json:"content"`
+}
+
+// contentBlock is a text, tool_use or tool_result block, in requests and
+// responses alike.
+type contentBlock struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text,omitempty"`
+	ID        string          `json:"id,omitempty"`          // tool_use
+	Name      string          `json:"name,omitempty"`        // tool_use
+	Input     json.RawMessage `json:"input,omitempty"`       // tool_use
+	ToolUseID string          `json:"tool_use_id,omitempty"` // tool_result
+	Content   string          `json:"content,omitempty"`     // tool_result
+}
+
+type tool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+type toolChoice struct {
+	Type                   string `json:"type"`
+	Name                   string `json:"name,omitempty"`
+	DisableParallelToolUse bool   `json:"disable_parallel_tool_use,omitempty"`
 }
 
 type messagesRequest struct {
-	Model         string    `json:"model"`
-	MaxTokens     int       `json:"max_tokens"`
-	System        string    `json:"system,omitempty"`
-	Messages      []message `json:"messages"`
-	Temperature   *float64  `json:"temperature,omitempty"`
-	TopP          *float64  `json:"top_p,omitempty"`
-	StopSequences []string  `json:"stop_sequences,omitempty"`
-	Stream        bool      `json:"stream,omitempty"`
+	Model         string      `json:"model"`
+	MaxTokens     int         `json:"max_tokens"`
+	System        string      `json:"system,omitempty"`
+	Messages      []message   `json:"messages"`
+	Tools         []tool      `json:"tools,omitempty"`
+	ToolChoice    *toolChoice `json:"tool_choice,omitempty"`
+	Temperature   *float64    `json:"temperature,omitempty"`
+	TopP          *float64    `json:"top_p,omitempty"`
+	StopSequences []string    `json:"stop_sequences,omitempty"`
+	Stream        bool        `json:"stream,omitempty"`
+}
+
+func badRequest(format string, args ...any) *providers.Error {
+	return &providers.Error{Status: http.StatusBadRequest, Message: fmt.Sprintf(format, args...)}
 }
 
 // translateRequest maps an OpenAI chat request to a Messages API request.
-// System and developer messages move to the top-level system field, and
-// consecutive same-role messages are merged because Anthropic requires turns to
-// alternate. Tool messages are not supported yet.
+// System and developer messages move to the top-level system field, tool
+// results become tool_result blocks in a user turn, and consecutive same-role
+// messages are merged because Anthropic requires turns to alternate.
 func translateRequest(r *openai.Request, model string, defaultMax int, stream bool) (*messagesRequest, error) {
 	out := &messagesRequest{
 		Model:         model,
@@ -67,27 +97,125 @@ func translateRequest(r *openai.Request, model string, defaultMax int, stream bo
 	if out.MaxTokens <= 0 {
 		out.MaxTokens = defaultMax
 	}
+	var err error
+	if out.Tools, out.ToolChoice, err = translateTools(r); err != nil {
+		return nil, err
+	}
 	var system []string
 	for _, m := range r.Messages {
-		text := m.Text()
+		var blocks []contentBlock
+		role := m.Role
 		switch m.Role {
 		case "system", "developer":
-			system = append(system, text)
-		case "user", "assistant":
-			if n := len(out.Messages); n > 0 && out.Messages[n-1].Role == m.Role {
-				out.Messages[n-1].Content += "\n\n" + text
-				continue
+			system = append(system, m.Text())
+			continue
+		case "user":
+			blocks = textBlocks(m.Text())
+		case "assistant":
+			blocks = textBlocks(m.Text())
+			for _, call := range m.ToolCalls {
+				block, err := toolUseBlock(call)
+				if err != nil {
+					return nil, err
+				}
+				blocks = append(blocks, block)
 			}
-			out.Messages = append(out.Messages, message{Role: m.Role, Content: text})
+		case "tool":
+			role = "user"
+			blocks = []contentBlock{{Type: "tool_result", ToolUseID: m.ToolCallID, Content: m.Text()}}
 		default:
-			return nil, &providers.Error{Status: http.StatusBadRequest, Message: fmt.Sprintf("role %q is not supported by the anthropic adapter", m.Role)}
+			return nil, badRequest("role %q is not supported by the anthropic adapter", m.Role)
 		}
+		out.Messages = appendTurn(out.Messages, role, blocks)
 	}
 	if len(out.Messages) == 0 {
-		return nil, &providers.Error{Status: http.StatusBadRequest, Message: "at least one user message is required"}
+		return nil, badRequest("at least one user message is required")
 	}
 	out.System = strings.Join(system, "\n\n")
 	return out, nil
+}
+
+// appendTurn adds blocks as a new turn, or to the last turn when it has the
+// same role. Adjacent text blocks are joined with a blank line, as before.
+func appendTurn(turns []message, role string, blocks []contentBlock) []message {
+	if len(blocks) == 0 {
+		return turns
+	}
+	n := len(turns)
+	if n == 0 || turns[n-1].Role != role {
+		return append(turns, message{Role: role, Content: blocks})
+	}
+	last := &turns[n-1]
+	if i := len(last.Content) - 1; last.Content[i].Type == "text" && blocks[0].Type == "text" {
+		last.Content[i].Text += "\n\n" + blocks[0].Text
+		blocks = blocks[1:]
+	}
+	last.Content = append(last.Content, blocks...)
+	return turns
+}
+
+// textBlocks wraps text in a block, or returns none for empty text, which
+// Anthropic rejects.
+func textBlocks(text string) []contentBlock {
+	if text == "" {
+		return nil
+	}
+	return []contentBlock{{Type: "text", Text: text}}
+}
+
+func toolUseBlock(call openai.ToolCall) (contentBlock, error) {
+	var input map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(call.Function.Arguments), &input); err != nil {
+		return contentBlock{}, badRequest("tool call %q: arguments must be a JSON object: %v", call.ID, err)
+	}
+	return contentBlock{Type: "tool_use", ID: call.ID, Name: call.Function.Name, Input: json.RawMessage(call.Function.Arguments)}, nil
+}
+
+// translateTools maps tools and tool_choice. tool_choice "none" becomes
+// {"type":"none"} rather than dropping tools, because a conversation that
+// already holds tool_use blocks must still declare its tools.
+func translateTools(r *openai.Request) ([]tool, *toolChoice, error) {
+	choice, err := r.DecodeToolChoice()
+	if err != nil {
+		return nil, nil, badRequest("%v", err)
+	}
+	if len(r.Tools) == 0 {
+		if choice.Mode != "" {
+			return nil, nil, badRequest("tool_choice is only allowed when tools are specified")
+		}
+		return nil, nil, nil
+	}
+	tools := make([]tool, 0, len(r.Tools))
+	for _, t := range r.Tools {
+		if t.Type != "function" {
+			return nil, nil, badRequest("tool type %q is not supported by the anthropic adapter", t.Type)
+		}
+		schema := t.Function.Parameters
+		if len(schema) == 0 || string(schema) == "null" {
+			schema = json.RawMessage(`{"type":"object"}`)
+		}
+		tools = append(tools, tool{Name: t.Function.Name, Description: t.Function.Description, InputSchema: schema})
+	}
+	disableParallel := r.ParallelToolCalls != nil && !*r.ParallelToolCalls
+	var tc *toolChoice
+	switch choice.Mode {
+	case "none":
+		return tools, &toolChoice{Type: "none"}, nil
+	case "":
+		if disableParallel {
+			tc = &toolChoice{Type: "auto"}
+		}
+	case "auto":
+		tc = &toolChoice{Type: "auto"}
+	case "required":
+		tc = &toolChoice{Type: "any"}
+	case "function":
+		tc = &toolChoice{Type: "tool", Name: choice.FunctionName}
+	}
+	if tc != nil {
+		tc.DisableParallelToolUse = disableParallel
+	}
+	return tools, tc, nil
 }
 
 // --- response translation ---
