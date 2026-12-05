@@ -16,7 +16,7 @@ The Postgres control plane and usage ledger, used when `store: postgres`: teams,
 
 1. **Money is `BIGINT` micro-dollars**, scanned into `int64`. Never `numeric` or floats; sums are cast back to `bigint`.
 2. **Only hashes are stored.** `PrincipalByHash` is the only lookup; it ignores revoked keys and returns `auth.ErrUnauthorized` when nothing matches.
-3. **A usage row needs a partition.** `EnsurePartitions` creates this month's and next month's under a transaction advisory lock, so replicas racing at startup do not collide. Run it at startup and periodically, so the next month always exists before it starts.
+3. **A usage row needs a partition.** `EnsurePartitions` creates this month's and next month's under a transaction advisory lock, so replicas racing at startup do not collide. `cmd/gateway` runs it at startup and `Gateway.MaintainPartitions` every hour, so the next month always exists before it starts.
 4. **`created_at` is when the request arrived**, which is also when its budget hold was taken, so a month's ledger sum matches the Redis month it was charged to.
 5. **Seeding upserts by ID.** `Seed` writes the config file's teams and keys in one transaction on every start: their limits and hashes follow the file, but `revoked_at` is never touched, so a revoked seed key stays revoked.
 6. **Errors carry their kind.** Unique violations are `ErrConflict`, foreign-key violations and missing rows are `ErrNotFound`.

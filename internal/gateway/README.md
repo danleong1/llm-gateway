@@ -12,7 +12,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 | `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
 | `holds.go` | `SweepHolds`, the periodic release of expired budget holds; `runEvery` |
-| `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger` |
+| `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger`, `MaintainPartitions` |
 | `reconcile.go` | `ReconcileBudgets`, `reconcileBudgets`: raise Redis budget spend to the ledger sum |
 
 ## Admission invariants
@@ -79,6 +79,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestKeysAndLimitsComeFromStore`: seeded and store-created keys authenticate; RPM and budget come from the store's team row.
 - `TestStoreDownIsServiceUnavailable`: an unreachable store is 503 `service_unavailable`, never 401; counted in `gateway_store_errors_total{op="auth"}`; `/readyz` 503.
 - `TestSweeperCoversStoreTeams`: holds of teams that exist only in Postgres are swept.
+- `TestPartitionJobCountsStoreErrors`: a failed partition run is counted in `gateway_store_errors_total{op="partitions"}`; without a store the job returns at once.
 
 `admin_test.go` (store harness, which sets an admin token):
 

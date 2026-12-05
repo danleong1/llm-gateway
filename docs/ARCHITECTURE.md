@@ -33,7 +33,7 @@ How a chat request moves through the gateway, which package does what, and which
 
 | Package | Responsibility |
 |---|---|
-| `cmd/gateway` | Loads config, starts tracing, connects Redis, runs the budget hold sweeper, serves, drains on SIGTERM (30s). Flag: `-config`. |
+| `cmd/gateway` | Loads config, starts tracing, connects Redis. With `store: postgres` it also opens Postgres (`$DATABASE_URL`), migrates, creates usage partitions and seeds the config file's teams and keys. Runs the hold sweeper, and with a store the ledger writer, budget reconciler and partition job; serves; drains on SIGTERM (30s), then stops the jobs, flushes the ledger and closes Postgres and Redis, in that order. Flag: `-config`; env `GATEWAY_ADMIN_TOKEN` enables `/admin`. |
 | `cmd/mock-provider` | OpenAI-compatible fake with runtime faults at `/admin/faults`. Flag: `-addr` (default `:9000`). |
 | `cmd/gwctl` | `genkey` and `hash <key>`; `team create\|list`, `key create\|revoke`, `usage` against the admin API (`-url`/`GATEWAY_URL`, `-token`/`GATEWAY_ADMIN_TOKEN`). |
 | `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |
@@ -76,6 +76,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | Does the hold fit the budget? | `budget.Monthly.Reserve` |
 | Release the hold and record spend | `budget.Monthly.Settle`, called only from `settle` |
 | Release holds whose request never settled | `budget.Monthly.Sweep`, called only from `Gateway.SweepHolds` |
+| Create next month's usage partition before it starts | `store.EnsurePartitions`: at startup in `cmd/gateway`, then hourly from `Gateway.MaintainPartitions` |
 | Restore budget spend Redis lost (raise to the ledger sum, never lower) | `budget.Monthly.Reconcile`, called only from `Gateway.reconcileBudgets` |
 | How long a hold lives (default and floor) | `config.Config.MaxRequestDuration` |
 | Tokens and micro-dollars to charge | `result.tokens`, `pricing.Table.Micros` |
