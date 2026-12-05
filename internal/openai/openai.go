@@ -5,15 +5,50 @@ package openai
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 )
 
 // Message is one chat message. Content is kept raw because OpenAI allows either
-// a string or an array of content parts.
+// a string or an array of content parts, and null beside assistant tool calls.
 type Message struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content,omitempty"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content,omitempty"`
+	ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`   // assistant
+	ToolCallID string          `json:"tool_call_id,omitempty"` // tool
+}
+
+// ToolCall is one function call made by an assistant message.
+type ToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
+	Function FunctionCall `json:"function"`
+}
+
+// FunctionCall names a function and carries its arguments as a JSON string.
+type FunctionCall struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments"`
+}
+
+// Tool is one entry of the request's tools list.
+type Tool struct {
+	Type     string             `json:"type"`
+	Function FunctionDefinition `json:"function"`
+}
+
+type FunctionDefinition struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"` // JSON Schema
+}
+
+// ToolChoice is a decoded tool_choice. Mode is "none", "auto", "required" or
+// "function" (with FunctionName set), and empty when the client sent none.
+type ToolChoice struct {
+	Mode         string
+	FunctionName string
 }
 
 // Text returns the message content as plain text, keeping only text parts.
@@ -56,11 +91,14 @@ type ChatRequest struct {
 	Temperature         *float64        `json:"temperature,omitempty"`
 	TopP                *float64        `json:"top_p,omitempty"`
 	Stop                json.RawMessage `json:"stop,omitempty"`
+	Tools               []Tool          `json:"tools,omitempty"`
+	ToolChoice          json.RawMessage `json:"tool_choice,omitempty"`
+	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
 }
 
 // Request is a parsed client request. Raw keeps every top-level field of the
 // original body so OpenAI-compatible upstreams also receive fields the gateway
-// does not model (tools, response_format, seed, ...).
+// does not model (response_format, seed, ...).
 type Request struct {
 	ChatRequest
 	Raw map[string]json.RawMessage
@@ -124,6 +162,35 @@ func (r *Request) StopSequences() []string {
 	return many
 }
 
+// DecodeToolChoice decodes tool_choice, which may be "none", "auto",
+// "required" or {"type":"function","function":{"name":...}}.
+func (r *Request) DecodeToolChoice() (ToolChoice, error) {
+	if len(r.ToolChoice) == 0 || string(r.ToolChoice) == "null" {
+		return ToolChoice{}, nil
+	}
+	var mode string
+	if err := json.Unmarshal(r.ToolChoice, &mode); err == nil {
+		switch mode {
+		case "none", "auto", "required":
+			return ToolChoice{Mode: mode}, nil
+		}
+		return ToolChoice{}, fmt.Errorf("tool_choice %q is not supported", mode)
+	}
+	var named struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(r.ToolChoice, &named); err != nil {
+		return ToolChoice{}, fmt.Errorf("tool_choice: %w", err)
+	}
+	if named.Type != "function" || named.Function.Name == "" {
+		return ToolChoice{}, errors.New(`tool_choice object must be {"type":"function","function":{"name":...}}`)
+	}
+	return ToolChoice{Mode: "function", FunctionName: named.Function.Name}, nil
+}
+
 type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
@@ -146,9 +213,12 @@ type CompletionChoice struct {
 	FinishReason string           `json:"finish_reason"`
 }
 
+// AssistantMessage is a response message. Content is null when the model only
+// called tools.
 type AssistantMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role      string     `json:"role"`
+	Content   *string    `json:"content"`
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 }
 
 // ChatChunk is one server-sent event of a streaming response.
@@ -168,8 +238,19 @@ type ChunkChoice struct {
 }
 
 type Delta struct {
-	Role    string `json:"role,omitempty"`
-	Content string `json:"content,omitempty"`
+	Role      string          `json:"role,omitempty"`
+	Content   string          `json:"content,omitempty"`
+	ToolCalls []ToolCallDelta `json:"tool_calls,omitempty"`
+}
+
+// ToolCallDelta is one fragment of a streamed tool call. Index identifies the
+// call across chunks; ID, Type and the function name arrive only in its first
+// fragment, and later fragments append to its arguments.
+type ToolCallDelta struct {
+	Index    int          `json:"index"`
+	ID       string       `json:"id,omitempty"`
+	Type     string       `json:"type,omitempty"`
+	Function FunctionCall `json:"function"`
 }
 
 type ErrorDetail struct {

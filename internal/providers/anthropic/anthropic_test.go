@@ -89,7 +89,7 @@ func TestChat(t *testing.T) {
 	if err := json.Unmarshal(resp.Body, &cc); err != nil {
 		t.Fatal(err)
 	}
-	if cc.Choices[0].Message.Content != "Hi!" || cc.Choices[0].FinishReason != "length" {
+	if c := cc.Choices[0].Message.Content; c == nil || *c != "Hi!" || cc.Choices[0].FinishReason != "length" {
 		t.Errorf("choice = %+v", cc.Choices[0])
 	}
 	if resp.Usage.PromptTokens != 10 || resp.Usage.CompletionTokens != 3 || resp.Usage.TotalTokens != 13 {

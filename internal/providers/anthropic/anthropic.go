@@ -132,13 +132,14 @@ func translateResponse(m *messagesResponse) *openai.ChatCompletion {
 			text.WriteString(c.Text)
 		}
 	}
+	content := text.String()
 	return &openai.ChatCompletion{
 		ID:      m.ID,
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
 		Model:   m.Model,
 		Choices: []openai.CompletionChoice{{
-			Message:      openai.AssistantMessage{Role: "assistant", Content: text.String()},
+			Message:      openai.AssistantMessage{Role: "assistant", Content: &content},
 			FinishReason: finishReason(m.StopReason),
 		}},
 		Usage: m.Usage.openai(),
