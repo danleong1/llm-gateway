@@ -13,6 +13,7 @@ import (
 
 	"github.com/danleong1/llm-gateway/internal/config"
 	"github.com/danleong1/llm-gateway/internal/providers"
+	"github.com/danleong1/llm-gateway/internal/providers/anthropic"
 	"github.com/danleong1/llm-gateway/internal/providers/openaicompat"
 )
 
@@ -31,6 +32,8 @@ func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
 		switch pc.Type {
 		case "openai":
 			ps[name] = openaicompat.New(name, pc.BaseURL, pc.APIKey(), client)
+		case "anthropic":
+			ps[name] = anthropic.New(name, pc.BaseURL, pc.APIKey(), client, cfg.Defaults.MaxTokens)
 		default:
 			return nil, fmt.Errorf("provider %q: unsupported type %q", name, pc.Type)
 		}

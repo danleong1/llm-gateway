@@ -1,0 +1,305 @@
+// Package anthropic adapts the Anthropic Messages API to the OpenAI chat
+// format the gateway speaks, in both directions, including streaming.
+package anthropic
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/danleong1/llm-gateway/internal/openai"
+	"github.com/danleong1/llm-gateway/internal/providers"
+)
+
+const apiVersion = "2023-06-01"
+
+type Provider struct {
+	name             string
+	baseURL          string
+	apiKey           string
+	client           *http.Client
+	defaultMaxTokens int // Anthropic requires max_tokens; OpenAI clients often omit it
+}
+
+func New(name, baseURL, apiKey string, client *http.Client, defaultMaxTokens int) *Provider {
+	return &Provider{name: name, baseURL: strings.TrimSuffix(baseURL, "/"), apiKey: apiKey, client: client, defaultMaxTokens: defaultMaxTokens}
+}
+
+func (p *Provider) Name() string { return p.name }
+
+// --- request translation ---
+
+type message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type messagesRequest struct {
+	Model         string    `json:"model"`
+	MaxTokens     int       `json:"max_tokens"`
+	System        string    `json:"system,omitempty"`
+	Messages      []message `json:"messages"`
+	Temperature   *float64  `json:"temperature,omitempty"`
+	TopP          *float64  `json:"top_p,omitempty"`
+	StopSequences []string  `json:"stop_sequences,omitempty"`
+	Stream        bool      `json:"stream,omitempty"`
+}
+
+// translateRequest maps an OpenAI chat request to a Messages API request.
+// System and developer messages move to the top-level system field, and
+// consecutive same-role messages are merged because Anthropic requires turns to
+// alternate. Tool messages are not supported yet.
+func translateRequest(r *openai.Request, model string, defaultMax int, stream bool) (*messagesRequest, error) {
+	out := &messagesRequest{
+		Model:         model,
+		MaxTokens:     r.MaxOutputTokens(),
+		Temperature:   r.Temperature,
+		TopP:          r.TopP,
+		StopSequences: r.StopSequences(),
+		Stream:        stream,
+	}
+	if out.MaxTokens <= 0 {
+		out.MaxTokens = defaultMax
+	}
+	var system []string
+	for _, m := range r.Messages {
+		text := m.Text()
+		switch m.Role {
+		case "system", "developer":
+			system = append(system, text)
+		case "user", "assistant":
+			if n := len(out.Messages); n > 0 && out.Messages[n-1].Role == m.Role {
+				out.Messages[n-1].Content += "\n\n" + text
+				continue
+			}
+			out.Messages = append(out.Messages, message{Role: m.Role, Content: text})
+		default:
+			return nil, &providers.Error{Status: http.StatusBadRequest, Message: fmt.Sprintf("role %q is not supported by the anthropic adapter", m.Role)}
+		}
+	}
+	if len(out.Messages) == 0 {
+		return nil, &providers.Error{Status: http.StatusBadRequest, Message: "at least one user message is required"}
+	}
+	out.System = strings.Join(system, "\n\n")
+	return out, nil
+}
+
+// --- response translation ---
+
+type messagesResponse struct {
+	ID      string `json:"id"`
+	Model   string `json:"model"`
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	StopReason string `json:"stop_reason"`
+	Usage      usage  `json:"usage"`
+}
+
+type usage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+}
+
+func (u usage) openai() *openai.Usage {
+	return &openai.Usage{PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens, TotalTokens: u.InputTokens + u.OutputTokens}
+}
+
+func finishReason(stop string) string {
+	switch stop {
+	case "max_tokens":
+		return "length"
+	case "tool_use":
+		return "tool_calls"
+	case "refusal":
+		return "content_filter"
+	default: // end_turn, stop_sequence
+		return "stop"
+	}
+}
+
+func translateResponse(m *messagesResponse) *openai.ChatCompletion {
+	var text strings.Builder
+	for _, c := range m.Content {
+		if c.Type == "text" {
+			text.WriteString(c.Text)
+		}
+	}
+	return &openai.ChatCompletion{
+		ID:      m.ID,
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   m.Model,
+		Choices: []openai.CompletionChoice{{
+			Message:      openai.AssistantMessage{Role: "assistant", Content: text.String()},
+			FinishReason: finishReason(m.StopReason),
+		}},
+		Usage: m.Usage.openai(),
+	}
+}
+
+// --- transport ---
+
+func (p *Provider) post(ctx context.Context, body any) (*http.Response, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/messages", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	hreq.Header.Set("x-api-key", p.apiKey)
+	hreq.Header.Set("anthropic-version", apiVersion)
+	resp, err := p.client.Do(hreq)
+	if err != nil {
+		return nil, providers.FromTransport(p.name, err)
+	}
+	if resp.StatusCode/100 != 2 {
+		defer resp.Body.Close()
+		return nil, providers.FromResponse(p.name, resp)
+	}
+	return resp, nil
+}
+
+func (p *Provider) withName(err error) error {
+	if pe, ok := err.(*providers.Error); ok && pe.Provider == "" {
+		pe.Provider = p.name
+	}
+	return err
+}
+
+func (p *Provider) Chat(ctx context.Context, req *providers.Request) (*providers.Response, error) {
+	mreq, err := translateRequest(req.Body, req.Model, p.defaultMaxTokens, false)
+	if err != nil {
+		return nil, p.withName(err)
+	}
+	resp, err := p.post(ctx, mreq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var mresp messagesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&mresp); err != nil {
+		return nil, providers.FromTransport(p.name, err)
+	}
+	out := translateResponse(&mresp)
+	body, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	return &providers.Response{Body: body, Usage: out.Usage}, nil
+}
+
+func (p *Provider) Stream(ctx context.Context, req *providers.Request) (providers.Stream, error) {
+	mreq, err := translateRequest(req.Body, req.Model, p.defaultMaxTokens, true)
+	if err != nil {
+		return nil, p.withName(err)
+	}
+	resp, err := p.post(ctx, mreq)
+	if err != nil {
+		return nil, err
+	}
+	return &stream{name: p.name, body: resp.Body, sse: providers.NewSSEReader(resp.Body), created: time.Now().Unix()}, nil
+}
+
+// --- stream translation ---
+
+// stream converts Anthropic's typed events (message_start, content_block_delta,
+// message_delta, message_stop) into OpenAI chat.completion.chunk events.
+type stream struct {
+	name    string
+	body    io.ReadCloser
+	sse     *providers.SSEReader
+	created int64
+	id      string
+	model   string
+	usage   usage
+	done    bool
+}
+
+type streamEvent struct {
+	Type    string `json:"type"`
+	Message struct {
+		ID    string `json:"id"`
+		Model string `json:"model"`
+		Usage usage  `json:"usage"`
+	} `json:"message"`
+	Delta struct {
+		Type       string `json:"type"`
+		Text       string `json:"text"`
+		StopReason string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage *struct {
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func (s *stream) Next() (*providers.Chunk, error) {
+	if s.done {
+		return nil, io.EOF
+	}
+	for {
+		_, data, err := s.sse.Next()
+		if err == io.EOF {
+			return nil, &providers.Error{Provider: s.name, Message: "stream ended before message_stop", Retryable: true}
+		}
+		if err != nil {
+			return nil, providers.FromTransport(s.name, err)
+		}
+		var ev streamEvent
+		if err := json.Unmarshal(data, &ev); err != nil {
+			return nil, &providers.Error{Provider: s.name, Message: "invalid stream event: " + err.Error(), Retryable: true}
+		}
+		switch ev.Type {
+		case "message_start":
+			s.id, s.model, s.usage = ev.Message.ID, ev.Message.Model, ev.Message.Usage
+			return s.chunk(openai.Delta{Role: "assistant"}, nil, ""), nil
+		case "content_block_delta":
+			if ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
+				return s.chunk(openai.Delta{Content: ev.Delta.Text}, nil, ev.Delta.Text), nil
+			}
+		case "message_delta":
+			if ev.Usage != nil {
+				s.usage.OutputTokens = ev.Usage.OutputTokens
+			}
+			if ev.Delta.StopReason != "" {
+				fr := finishReason(ev.Delta.StopReason)
+				return s.chunk(openai.Delta{}, &fr, ""), nil
+			}
+		case "message_stop":
+			s.done = true
+			u := s.usage.openai()
+			data, _ := json.Marshal(openai.ChatChunk{ID: s.id, Object: "chat.completion.chunk", Created: s.created, Model: s.model, Choices: []openai.ChunkChoice{}, Usage: u})
+			return &providers.Chunk{Data: data, Usage: u, UsageOnly: true}, nil
+		case "error":
+			msg, typ := "unknown stream error", ""
+			if ev.Error != nil {
+				msg, typ = ev.Error.Message, ev.Error.Type
+			}
+			return nil, &providers.Error{Provider: s.name, Message: msg, Retryable: typ == "overloaded_error" || typ == "api_error"}
+		}
+		// ping, content_block_start, content_block_stop: nothing to emit
+	}
+}
+
+func (s *stream) chunk(d openai.Delta, finish *string, text string) *providers.Chunk {
+	data, _ := json.Marshal(openai.ChatChunk{
+		ID: s.id, Object: "chat.completion.chunk", Created: s.created, Model: s.model,
+		Choices: []openai.ChunkChoice{{Delta: d, FinishReason: finish}},
+	})
+	return &providers.Chunk{Data: data, Text: text}
+}
+
+func (s *stream) Close() error { return s.body.Close() }
