@@ -1,0 +1,35 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "gateway-compose",
+      "url": "http://localhost:8080",
+      "port": 8080
+    },
+    {
+      "name": "grafana-compose",
+      "url": "http://localhost:3000",
+      "port": 3000
+    },
+    {
+      "name": "jaeger-compose",
+      "url": "http://localhost:16686",
+      "port": 16686
+    },
+    {
+      "name": "prometheus-compose",
+      "url": "http://localhost:9090",
+      "port": 9090
+    },
+    {
+      "name": "gateway-local",
+      "runtimeExecutable": "/bin/bash",
+      "runtimeArgs": [
+        "-c",
+        "export PATH=/opt/homebrew/bin:/usr/bin:/bin:$HOME/go/bin && cd /Users/dan/Projects/llm-gateway && go run ./cmd/gateway -config config.example.yaml"
+      ],
+      "port": 8080,
+      "autoPort": false
+    }
+  ]
+}
