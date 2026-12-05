@@ -1,9 +1,11 @@
 package anthropic
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +16,8 @@ import (
 )
 
 var update = flag.Bool("update", false, "rewrite the golden files in testdata")
+
+const goldenCreated = 1700000000
 
 // goldenCases returns the case names in dir whose input file ends in suffix.
 func goldenCases(t *testing.T, dir, suffix string) []string {
@@ -100,6 +104,77 @@ func TestTranslateRequestGolden(t *testing.T) {
 				t.Errorf("%s exists but the case produced %s", other, filepath.Base(golden))
 			}
 			checkGolden(t, golden, got)
+		})
+	}
+}
+
+func TestTranslateResponseGolden(t *testing.T) {
+	for _, c := range goldenCases(t, "testdata/responses", ".anthropic.json") {
+		t.Run(filepath.Base(c), func(t *testing.T) {
+			var m messagesResponse
+			if err := json.Unmarshal(readFile(t, c+".anthropic.json"), &m); err != nil {
+				t.Fatal(err)
+			}
+			got, err := translateResponse(&m, goldenCreated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkGolden(t, c+".openai.json", got)
+		})
+	}
+}
+
+// replayStream feeds an Anthropic SSE fixture through the stream translator
+// and returns every chunk it yields.
+func replayStream(t *testing.T, path string) []*providers.Chunk {
+	t.Helper()
+	body := io.NopCloser(bytes.NewReader(readFile(t, path)))
+	st := &stream{name: "anthropic", body: body, sse: providers.NewSSEReader(body), created: goldenCreated}
+	var chunks []*providers.Chunk
+	for {
+		c, err := st.Next()
+		if errors.Is(err, io.EOF) {
+			return chunks
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks = append(chunks, c)
+	}
+}
+
+func TestStreamGolden(t *testing.T) {
+	for _, c := range goldenCases(t, "testdata/streams", ".anthropic.sse") {
+		t.Run(filepath.Base(c), func(t *testing.T) {
+			chunks := replayStream(t, c+".anthropic.sse")
+			golden := c + ".openai.jsonl"
+			if *update {
+				var out bytes.Buffer
+				for _, ch := range chunks {
+					out.Write(ch.Data)
+					out.WriteByte('\n')
+				}
+				if err := os.WriteFile(golden, out.Bytes(), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			want := strings.Split(strings.TrimSuffix(string(readFile(t, golden)), "\n"), "\n")
+			if len(chunks) != len(want) {
+				t.Fatalf("got %d chunks, %s has %d", len(chunks), golden, len(want))
+			}
+			for i, ch := range chunks {
+				var gotValue, wantValue any
+				if err := json.Unmarshal(ch.Data, &gotValue); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal([]byte(want[i]), &wantValue); err != nil {
+					t.Fatalf("%s line %d: %v", golden, i+1, err)
+				}
+				if !reflect.DeepEqual(gotValue, wantValue) {
+					t.Errorf("%s line %d (run go test -update to accept):\n got %s\nwant %s", golden, i+1, ch.Data, want[i])
+				}
+			}
 		})
 	}
 }

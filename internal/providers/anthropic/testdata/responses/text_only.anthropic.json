@@ -1,0 +1,13 @@
+{
+  "id": "msg_04",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-test",
+  "content": [
+    {"type": "text", "text": "It is "},
+    {"type": "text", "text": "18C."}
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {"input_tokens": 500, "output_tokens": 6}
+}

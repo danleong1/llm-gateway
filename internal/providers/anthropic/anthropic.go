@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -221,14 +222,11 @@ func translateTools(r *openai.Request) ([]tool, *toolChoice, error) {
 // --- response translation ---
 
 type messagesResponse struct {
-	ID      string `json:"id"`
-	Model   string `json:"model"`
-	Content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	StopReason string `json:"stop_reason"`
-	Usage      usage  `json:"usage"`
+	ID         string         `json:"id"`
+	Model      string         `json:"model"`
+	Content    []contentBlock `json:"content"`
+	StopReason string         `json:"stop_reason"`
+	Usage      usage          `json:"usage"`
 }
 
 type usage struct {
@@ -253,25 +251,36 @@ func finishReason(stop string) string {
 	}
 }
 
-func translateResponse(m *messagesResponse) *openai.ChatCompletion {
+func translateResponse(m *messagesResponse, created int64) (*openai.ChatCompletion, error) {
 	var text strings.Builder
+	msg := openai.AssistantMessage{Role: "assistant"}
 	for _, c := range m.Content {
-		if c.Type == "text" {
+		switch c.Type {
+		case "text":
 			text.WriteString(c.Text)
+		case "tool_use":
+			var args bytes.Buffer
+			if err := json.Compact(&args, c.Input); err != nil {
+				return nil, fmt.Errorf("tool_use %q input: %w", c.ID, err)
+			}
+			msg.ToolCalls = append(msg.ToolCalls, openai.ToolCall{ID: c.ID, Type: "function", Function: openai.FunctionCall{Name: c.Name, Arguments: args.String()}})
 		}
 	}
-	content := text.String()
+	if text.Len() > 0 {
+		content := text.String()
+		msg.Content = &content
+	}
 	return &openai.ChatCompletion{
 		ID:      m.ID,
 		Object:  "chat.completion",
-		Created: time.Now().Unix(),
+		Created: created,
 		Model:   m.Model,
 		Choices: []openai.CompletionChoice{{
-			Message:      openai.AssistantMessage{Role: "assistant", Content: &content},
+			Message:      msg,
 			FinishReason: finishReason(m.StopReason),
 		}},
 		Usage: m.Usage.openai(),
-	}
+	}, nil
 }
 
 // --- transport ---
@@ -321,7 +330,10 @@ func (p *Provider) Chat(ctx context.Context, req *providers.Request) (*providers
 	if err := json.NewDecoder(resp.Body).Decode(&mresp); err != nil {
 		return nil, providers.FromTransport(p.name, err)
 	}
-	out := translateResponse(&mresp)
+	out, err := translateResponse(&mresp, time.Now().Unix())
+	if err != nil {
+		return nil, providers.FromTransport(p.name, err)
+	}
 	body, err := json.Marshal(out)
 	if err != nil {
 		return nil, err
@@ -343,8 +355,9 @@ func (p *Provider) Stream(ctx context.Context, req *providers.Request) (provider
 
 // --- stream translation ---
 
-// stream converts Anthropic's typed events (message_start, content_block_delta,
-// message_delta, message_stop) into OpenAI chat.completion.chunk events.
+// stream converts Anthropic's typed events (message_start, content_block_start,
+// content_block_delta, message_delta, message_stop) into OpenAI
+// chat.completion.chunk events.
 type stream struct {
 	name    string
 	body    io.ReadCloser
@@ -354,19 +367,36 @@ type stream struct {
 	model   string
 	usage   usage
 	done    bool
+	// toolBlocks holds each tool_use block seen so far; a block's position here
+	// is its OpenAI tool_calls index.
+	toolBlocks []toolBlock
+}
+
+type toolBlock struct {
+	blockIndex    int // Anthropic content block index
+	argumentsSent bool
+}
+
+// toolIndex returns the tool_calls index of an Anthropic block, or -1 when the
+// block is not a tool_use block.
+func (s *stream) toolIndex(blockIndex int) int {
+	return slices.IndexFunc(s.toolBlocks, func(b toolBlock) bool { return b.blockIndex == blockIndex })
 }
 
 type streamEvent struct {
 	Type    string `json:"type"`
+	Index   int    `json:"index"`
 	Message struct {
 		ID    string `json:"id"`
 		Model string `json:"model"`
 		Usage usage  `json:"usage"`
 	} `json:"message"`
-	Delta struct {
-		Type       string `json:"type"`
-		Text       string `json:"text"`
-		StopReason string `json:"stop_reason"`
+	ContentBlock contentBlock `json:"content_block"`
+	Delta        struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
 	Usage *struct {
 		OutputTokens int `json:"output_tokens"`
@@ -397,9 +427,29 @@ func (s *stream) Next() (*providers.Chunk, error) {
 		case "message_start":
 			s.id, s.model, s.usage = ev.Message.ID, ev.Message.Model, ev.Message.Usage
 			return s.chunk(openai.Delta{Role: "assistant"}, nil, ""), nil
+		case "content_block_start":
+			if ev.ContentBlock.Type == "tool_use" {
+				s.toolBlocks = append(s.toolBlocks, toolBlock{blockIndex: ev.Index})
+				call := openai.ToolCallDelta{Index: len(s.toolBlocks) - 1, ID: ev.ContentBlock.ID, Type: "function", Function: openai.FunctionCall{Name: ev.ContentBlock.Name}}
+				return s.chunk(openai.Delta{ToolCalls: []openai.ToolCallDelta{call}}, nil, ""), nil
+			}
 		case "content_block_delta":
 			if ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
 				return s.chunk(openai.Delta{Content: ev.Delta.Text}, nil, ev.Delta.Text), nil
+			}
+			if ev.Delta.Type == "input_json_delta" && ev.Delta.PartialJSON != "" {
+				toolIndex := s.toolIndex(ev.Index)
+				if toolIndex < 0 {
+					return nil, &providers.Error{Provider: s.name, Message: fmt.Sprintf("input_json_delta for block %d, which is not a tool_use block", ev.Index), Retryable: true}
+				}
+				s.toolBlocks[toolIndex].argumentsSent = true
+				return s.toolArguments(toolIndex, ev.Delta.PartialJSON), nil
+			}
+		case "content_block_stop":
+			// A tool without parameters streams no input JSON; OpenAI clients
+			// parse the arguments, so they get "{}" as OpenAI itself sends.
+			if toolIndex := s.toolIndex(ev.Index); toolIndex >= 0 && !s.toolBlocks[toolIndex].argumentsSent {
+				return s.toolArguments(toolIndex, "{}"), nil
 			}
 		case "message_delta":
 			if ev.Usage != nil {
@@ -421,8 +471,13 @@ func (s *stream) Next() (*providers.Chunk, error) {
 			}
 			return nil, &providers.Error{Provider: s.name, Message: msg, Retryable: typ == "overloaded_error" || typ == "api_error"}
 		}
-		// ping, content_block_start, content_block_stop: nothing to emit
+		// ping, text block start and stop: nothing to emit
 	}
+}
+
+func (s *stream) toolArguments(toolIndex int, arguments string) *providers.Chunk {
+	call := openai.ToolCallDelta{Index: toolIndex, Function: openai.FunctionCall{Arguments: arguments}}
+	return s.chunk(openai.Delta{ToolCalls: []openai.ToolCallDelta{call}}, nil, arguments)
 }
 
 func (s *stream) chunk(d openai.Delta, finish *string, text string) *providers.Chunk {

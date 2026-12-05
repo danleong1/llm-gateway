@@ -1,0 +1,31 @@
+{
+  "id": "msg_01",
+  "object": "chat.completion",
+  "created": 1700000000,
+  "model": "claude-test",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "toolu_01",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Paris\",\"units\":{\"temp\":\"C\"}}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 400,
+    "completion_tokens": 55,
+    "total_tokens": 455
+  }
+}

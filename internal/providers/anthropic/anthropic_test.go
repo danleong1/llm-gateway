@@ -225,3 +225,30 @@ func TestChatRejectsInvalidToolArgumentsBeforeCallingUpstream(t *testing.T) {
 		t.Fatalf("want non-retryable 400 from anthropic, got %v", err)
 	}
 }
+
+// Chunk.Text feeds the gateway's output estimate when a stream breaks before
+// usage arrives, so it counts tool-call arguments as well as content.
+func TestStreamTextCountsToolArguments(t *testing.T) {
+	var text strings.Builder
+	for _, c := range replayStream(t, "testdata/streams/text_then_tool_use.anthropic.sse") {
+		text.WriteString(c.Text)
+	}
+	if want := `Let me check the weather.{"city": "Paris"}`; text.String() != want {
+		t.Errorf("text = %q, want %q", text.String(), want)
+	}
+}
+
+func TestStreamRejectsInputDeltaForNonToolBlock(t *testing.T) {
+	body := io.NopCloser(strings.NewReader(`event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+`))
+	st := &stream{name: "anthropic", body: body, sse: providers.NewSSEReader(body)}
+	_, err := st.Next()
+	if !providers.IsRetryable(err) || !strings.Contains(err.Error(), "not a tool_use block") {
+		t.Fatalf("want retryable protocol error, got %v", err)
+	}
+}
