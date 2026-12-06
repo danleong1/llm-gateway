@@ -6,14 +6,15 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 | File | Holds |
 |---|---|
-| `gateway.go` | `New` (builds every allowed target and its breaker, and the authenticator: config map or cached store lookup), `Handler` (mounts `/admin/` when a store and admin token are set), `serveReady`, `authenticate`, `teamIDs`, `serveModels`, `resolve`, `newBreaker` |
+| `gateway.go` | `New` (builds every allowed target with its breaker and latency average, and the authenticator: config map or cached store lookup), `Handler` (mounts `/admin/` when a store and admin token are set), `serveReady`, `authenticate`, `teamIDs`, `serveModels`, `resolve` (model name to `route`), `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
-| `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
+| `forward.go` | `forward`, `attemptPlan` (with `weightedPick`, `fastestTarget`), `chargesRetryBudget`, `open`, `abandon`, `commit`, `commitStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
 | `holds.go` | `SweepHolds`, the periodic release of expired budget holds; `runEvery` |
 | `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger`, `MaintainPartitions` |
 | `reconcile.go` | `ReconcileBudgets`, `reconcileBudgets`: raise Redis budget spend to the ledger sum; the first complete pass makes `serveReady` report ready |
+| `breakers.go` | `publishTrip`, `ShareBreakers`, `applyTrip`: breaker trips shared across replicas through Redis pub/sub (`circuit_breaker.shared`) |
 
 ## Admission invariants
 
@@ -28,14 +29,18 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 ## Forwarding invariants
 
-1. **`attemptPlan` wraps the chain** (`a, b, a, ...`) up to `retry.max_attempts`, so a single-target route still gets retries.
-2. **Only retryable errors move on.** 5xx, 408, 429, 529, transport errors and our own timeouts. A non-retryable upstream 4xx is passed through with its status by `writeUpstreamError` as `upstream_error`. A request the adapter rejects before calling upstream (a `*providers.Error` with `Type` set, such as an untranslatable Anthropic tool request) is returned with that type and the adapter's message alone, for example 400 `invalid_request_error`.
-3. **Open breakers are skipped without an attempt.** If no attempt was made at all, the client gets 503 `no_healthy_providers` with `Retry-After`.
-4. **A non-stream response commits when it is written.** Nothing is written to the client until an attempt succeeds.
-5. **A stream commits on its first chunk.** `tryStream` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
-6. **A client disconnect is final.** The request context cancels the upstream call; `classify` returns `errClientGone`; no further attempts, and the breaker records success. A stream settles with the output produced so far (`result.tokens`).
-7. **Each attempt is bounded by `timeouts.total`.** Attempt latency and outcome for streams are measured to the first token.
-8. **Each write to the client is bounded by `timeouts.client_write`.** `serveChat` wraps the writer in `deadlineWriter`, which refreshes the connection's write deadline before every write and flush. A client that stays connected but stops reading fails a write, which cancels the request context: from there it is a client disconnect (6), so the request settles well before `budget.hold_ttl`. The bound is per write, so long streams to a reading client are unaffected.
+1. **`attemptPlan` builds each request's attempt order.** The route's `strategy` picks the first target: `priority` the first in the chain, `weighted` one at random by `weights` (`weightedPick`, drawing from `Gateway.intN`), `least_latency` the lowest moving average of successful attempt latency (`fastestTarget`; streams and non-streaming calls are averaged apart, and a target with no sample for 30s is explored by one request). The other targets follow in configured order, and the plan wraps (`a, b, a, ...`) up to `retry.max_attempts`, so a single-target route still gets retries. A `provider/model` request is a one-target `priority` route. Every successful attempt feeds its target's average in `startAttempt`, whatever the route's strategy.
+2. **The retry budget charges retries, not the first failover.** `chargesRetryBudget`: the second attempt is free when it goes to a different target than the first; a retry of the same target and every attempt after the second spend a retry.
+3. **Only retryable errors move on.** 5xx, 408, 429, 529, transport errors and our own timeouts. A non-retryable upstream 4xx is passed through with its status by `writeUpstreamError` as `upstream_error`. A request the adapter rejects before calling upstream (a `*providers.Error` with `Type` set, such as an untranslatable Anthropic tool request) is returned with that type and the adapter's message alone, for example 400 `invalid_request_error`.
+4. **Open breakers are skipped without an attempt.** If no attempt was made at all, the client gets 503 `no_healthy_providers` with `Retry-After`.
+5. **A non-stream response commits when it is written.** Nothing is written to the client until an attempt succeeds.
+6. **A stream commits on its first chunk.** `open` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
+7. **A client disconnect is final.** The request context cancels the upstream call; `classify` returns `errClientGone`; no further attempts, and the breaker records success. A stream settles with the output produced so far (`result.tokens`).
+8. **Each attempt is bounded by `timeouts.total`.** Attempt latency and outcome for streams are measured to the first token.
+9. **Each write to the client is bounded by `timeouts.client_write`.** `serveChat` wraps the writer in `deadlineWriter`, which refreshes the connection's write deadline before every write and flush. A client that stays connected but stops reading fails a write, which cancels the request context: from there it is a client disconnect (7), so the request settles well before `budget.hold_ttl`. The bound is per write, so long streams to a reading client are unaffected.
+10. **Hedging (`hedge_after` on a route).** Each attempt runs `open` in its own goroutine. If an attempt has no output (full response, or first chunk) after `hedge_after`, `forward` starts the next target in the plan alongside it, if that is a different target, the retry budget allows one more retry (hedges are always charged) and its breaker allows it; `gateway_hedges_total{target}` counts it. At most two attempts are in flight, and hedges use up plan entries, so a request still makes at most `retry.max_attempts` attempts. The first attempt with output is committed; `abandon` cancels the other with `errLostRace`. A cancelled loser records success in its breaker (it did not fail) and outcome `lost_race`; a loser whose stream opened in the same instant is closed and recorded by `abandon`. Each attempt that failed while the other was still running is a normal failure, and a non-retryable error is returned only once neither attempt can still answer.
+11. **Only the winner is billed.** `settle` prices the winner's usage. A cancelled loser may still have cost prompt tokens upstream (providers can bill for a request cancelled after prefill started); the gateway cannot see that, so it is not charged to the team. It is a cost of hedging, bounded by the retry budget and visible as `gateway_hedges_total` times the prompt size.
+12. **Shared breaker trips are optional and best effort (`circuit_breaker.shared`, needs Redis).** When a breaker opens on its own outcomes, `publishTrip` announces the target and `open_duration` (a duration, so clock skew does not matter) on `gateway:breaker:open`, in the background so a slow Redis never holds up a request. Every replica runs `ShareBreakers` (started in `cmd/gateway` next to `SweepHolds`), which opens its own breaker for that target with `Breaker.OpenFor` and ignores its own announcements. Only opening is shared: each replica half-opens and probes on its own. A failed publish counts `gateway_redis_errors_total{op="breaker"}`; trips announced while a replica is disconnected are missed, and it still trips on its own outcomes.
 
 ## Observability invariants
 
@@ -57,12 +62,32 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestAdapterRejectionIsInvalidRequest`: an Anthropic translation failure is 400 `invalid_request_error`, never reaches the upstream.
 - `TestStreamFailsOverBeforeFirstToken`, `TestMidStreamFailureIsReportedInBand`
 - `TestCircuitOpensAndSkipsTarget`, `TestAllTargetsFail`
+- `TestFailoverToHealthyTargetIsNotChargedToRetryBudget`: 30% primary errors, a nearly empty retry budget and a healthy fallback: every request succeeds.
+- `TestRetryBudgetCapsSameTargetRetries` (single-target route), `TestRetryBudgetChargesAttemptsBeyondTheSecond`
+
+`routing_test.go`:
+
+- `TestWeightedRoutePicksFirstTargetByWeight`: draws from `[0, sum(weights))` via `Gateway.intN`.
+- `TestWeightedRouteFallsBackToTheRestOfTheChain`: after the pick, the chain in configured order.
+- `TestLeastLatencyRoutePrefersFastestTarget`: each unmeasured target is explored once, then the faster serves; streams are measured apart.
+
+`hedge_test.go`:
+
+- `TestHedgeWinsWhenPrimaryIsSlow` (non-streaming and streaming): the hedge to b answers; a is cancelled upstream, counted `lost_race`, not a breaker failure, not billed.
+- `TestNoHedgeWhenPrimaryIsFast`
+- `TestHedgeLoserIsRecordedOnceAsSuccess`: a half-open target that loses two hedges uses and then closes both probe slots (seen red with the loser recorded as a failure, and recorded twice).
+- `TestAbandonClosesAndRecordsAStreamThatOpenedLate` (seen red without the `Record`).
 
 `models_test.go`:
 
 - `TestUnlistedConcreteModelIsNotFound`: route targets and provider `models` resolve; anything else is 404, never reaches an upstream and never becomes a label.
 - `TestModelsListsRoutesAndAllowedTargets`
 - `TestModelsRequiresKeyAndFollowsItsAllowlist`: no or wrong key is 401; a key with an allowlist sees only its resolvable models.
+
+`breakers_test.go` (two gateways on one miniredis):
+
+- `TestBreakerTripIsSharedWithOtherReplicas`: a trip on one replica opens the same target's breaker on the other, and only that one (seen red without the publish).
+- `TestBreakerTripsStayLocalUnlessShared`: without `shared`, `ShareBreakers` returns at once and never subscribes.
 
 `holds_test.go`:
 

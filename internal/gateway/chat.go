@@ -54,7 +54,7 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request) {
 		openai.WriteError(w, http.StatusForbidden, "permission_denied", "this key may not use model "+quote(req.Model))
 		return
 	}
-	targets, err := g.resolve(req.Model)
+	rt, err := g.resolve(req.Model)
 	if err != nil {
 		openai.WriteError(w, http.StatusNotFound, "model_not_found", err.Error())
 		return
@@ -70,11 +70,11 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request) {
 	if maxOut <= 0 {
 		maxOut = g.cfg.Defaults.MaxTokens
 	}
-	adm := &admission{requestID: rl.id, principal: principal, targets: targets, estPrompt: req.EstimatePromptTokens(), estOutput: maxOut}
+	adm := &admission{requestID: rl.id, principal: principal, targets: rt.targets, estPrompt: req.EstimatePromptTokens(), estOutput: maxOut}
 	if !g.admit(ctx, w, adm) {
 		return
 	}
 
-	rl.res = g.forward(ctx, w, req, targets, rl.start)
+	rl.res = g.forward(ctx, w, req, rt, rl.start)
 	rl.in, rl.out, rl.costMicros = g.settle(ctx, adm, rl.res)
 }

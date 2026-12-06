@@ -3,7 +3,7 @@
 # loadtest/results/. Usage:
 #
 #   ./loadtest/run.sh                 # overhead, failover, ratelimit
-#   ./loadtest/run.sh overhead        # one test: overhead | failover | ablation | ratelimit
+#   ./loadtest/run.sh overhead        # one test: overhead | failover | ablation | host | ratelimit
 #
 # Environment: RATES, STAGE (overhead), RATE, DURATION (failover),
 # N, R, BUDGET_N, RUNS (ratelimit). See loadtest/README.md.
@@ -51,9 +51,9 @@ failover() {
   local variant since
   for variant in partial down; do
     if [[ $variant == down ]]; then
-      # Start `down` in a fresh breaker window. Right after `partial` the
-      # window holds thousands of outcomes at ~30% failures, and the breaker
-      # needs hundreds more failures to reach 50% (see docs/BENCHMARKS.md).
+      # Start `down` in a fresh breaker window, as the recorded runs did: with
+      # a tumbling window, right after `partial` the breaker needed hundreds
+      # more failures to reach 50% (`host` measures both; docs/BENCHMARKS.md).
       sleep 35
     fi
     since=$(utc)
@@ -95,6 +95,48 @@ ablation() {
   done
 }
 
+# Failover against a build of the working tree on the host (:8082) with the
+# shipped settings (loadtest/host/shipped.yaml), including `down` straight after
+# `partial`, then a slow primary under priority, least_latency and hedge_after
+# routes. Results get a -v2 suffix, next to the compose-stack runs they repeat.
+host() {
+  local tmp bin pid cfg
+  local gw=(-e GW1=http://localhost:8082)
+  tmp=$(mktemp -d)
+  bin=$tmp/gateway
+  go build -o "$bin" ./cmd/gateway
+  for cfg in shipped least-latency hedge; do
+    "$bin" -config "loadtest/host/$cfg.yaml" >"$tmp/$cfg.log" 2>&1 &
+    pid=$!
+    for _ in $(seq 1 50); do curl -fs localhost:8082/readyz >/dev/null && break || sleep 0.2; done
+    case $cfg in
+      shipped)
+        # Each primary failure fails over to mock-b without spending a retry:
+        # ~1.3 attempts per request at 30% errors.
+        run_k6 failover-partial-v2 "${gw[@]}" -e LABEL=v2 -e VARIANT=partial \
+          -e MIN_SUCCESS=0.99 -e MAX_ATTEMPTS=1.35 loadtest/failover.js
+        run_k6 failover-down-after-partial-v2 "${gw[@]}" -e LABEL=after-partial-v2 -e VARIANT=down loadtest/failover.js
+        sleep 35
+        run_k6 failover-down-fresh-window-v2 "${gw[@]}" -e LABEL=fresh-window-v2 -e VARIANT=down loadtest/failover.js
+        run_k6 failover-slow-priority-v2 "${gw[@]}" -e LABEL=priority-v2 -e VARIANT=slow -e P99_MS=300 loadtest/failover.js
+        ;;
+      least-latency)
+        run_k6 failover-slow-least-latency-v2 "${gw[@]}" -e LABEL=least-latency-v2 -e VARIANT=slow loadtest/failover.js
+        ;;
+      hedge)
+        # Hedges spend retries: ~20% of requests hedge, the rest wait for mock A.
+        run_k6 failover-slow-hedge-v2 "${gw[@]}" -e LABEL=hedge-v2 -e VARIANT=slow -e P99_MS=300 loadtest/failover.js
+        ;;
+    esac
+    echo "host $cfg: breaker transitions: $(
+      grep '"circuit breaker state changed"' "$tmp/$cfg.log" |
+        sed -E 's/.*"time":"([^"]*)".*"target":"([^"]*)","state":"([a-z_]*)".*/\1 \2=\3/' | paste -sd' ' -
+    )" | tee -a "$TIMES"
+    kill "$pid"
+    wait "$pid" 2>/dev/null || true
+  done
+}
+
 ratelimit() {
   local i month
   month=$(date -u +%Y-%m)
@@ -112,9 +154,9 @@ if [[ $# -eq 0 ]]; then
 fi
 for t in "$@"; do
   case $t in
-    overhead | failover | ablation | ratelimit) "$t" ;;
+    overhead | failover | ablation | host | ratelimit) "$t" ;;
     *)
-      echo "unknown test: $t (overhead | failover | ablation | ratelimit)" >&2
+      echo "unknown test: $t (overhead | failover | ablation | host | ratelimit)" >&2
       exit 2
       ;;
   esac

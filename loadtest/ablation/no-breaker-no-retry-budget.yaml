@@ -43,6 +43,7 @@ retry:
 circuit_breaker:
   window: 30s
   min_requests: 1000000000 # never trips
+  consecutive_failures: 1000000000
   failure_rate: 0.5
   open_duration: 15s
   half_open_probes: 2

@@ -25,6 +25,7 @@ type Metrics struct {
 	Attempts        *prometheus.CounterVec   // target, outcome
 	AttemptDuration *prometheus.HistogramVec // target, outcome
 	Failovers       *prometheus.CounterVec   // from
+	Hedges          *prometheus.CounterVec   // target
 	Tokens          *prometheus.CounterVec   // team, target, direction
 	CostUSD         *prometheus.CounterVec   // team, target
 	RateLimited     *prometheus.CounterVec   // team
@@ -57,6 +58,7 @@ func NewMetrics() *Metrics {
 		Attempts:        f.counter("gateway_upstream_attempts_total", "Upstream attempts by outcome.", "target", "outcome"),
 		AttemptDuration: f.histogram("gateway_upstream_attempt_seconds", "Upstream attempt latency (to completion, or to first token for streams).", latency, "target", "outcome"),
 		Failovers:       f.counter("gateway_failovers_total", "Failed attempts that moved on to another attempt.", "from"),
+		Hedges:          f.counter("gateway_hedges_total", "Hedged attempts, started alongside an attempt with no output after the route's hedge_after, by the target hedged to.", "target"),
 		Tokens:          f.counter("gateway_tokens_total", "Tokens processed.", "team", "target", "direction"),
 		CostUSD:         f.counter("gateway_cost_usd_total", "Spend in USD.", "team", "target"),
 		RateLimited:     f.counter("gateway_ratelimit_rejections_total", "Requests rejected by rate limits.", "team"),

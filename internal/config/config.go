@@ -43,11 +43,13 @@ type Retry struct {
 }
 
 type CircuitBreaker struct {
-	Window         time.Duration `yaml:"window"`
-	MinRequests    int           `yaml:"min_requests"`
-	FailureRate    float64       `yaml:"failure_rate"`
-	OpenDuration   time.Duration `yaml:"open_duration"`
-	HalfOpenProbes int           `yaml:"half_open_probes"`
+	Window              time.Duration `yaml:"window"` // sliding, in 10 buckets
+	MinRequests         int           `yaml:"min_requests"`
+	FailureRate         float64       `yaml:"failure_rate"`
+	ConsecutiveFailures int           `yaml:"consecutive_failures"` // trips at once, whatever the window holds
+	OpenDuration        time.Duration `yaml:"open_duration"`
+	HalfOpenProbes      int           `yaml:"half_open_probes"`
+	Shared              bool          `yaml:"shared"` // replicas open each other's breakers through Redis pub/sub
 }
 
 type Redis struct {
@@ -130,7 +132,23 @@ func (p ProviderConfig) APIKey() string {
 // "provider/model" targets.
 type Route struct {
 	Targets []string `yaml:"targets"`
+	// Strategy picks each request's first target: "priority" (the first one),
+	// "weighted" (at random, by Weights) or "least_latency" (the lowest recent
+	// latency). The other targets follow in configured order as fallbacks.
+	Strategy string `yaml:"strategy"`
+	Weights  []int  `yaml:"weights"` // weighted only: one per target
+	// HedgeAfter, if set, starts the next target alongside an attempt that has
+	// produced no output (response or first chunk) after this long; the first
+	// to answer is used and the other cancelled.
+	HedgeAfter time.Duration `yaml:"hedge_after"`
 }
+
+// Routing strategies.
+const (
+	Priority     = "priority"
+	Weighted     = "weighted"
+	LeastLatency = "least_latency"
+)
 
 type Defaults struct {
 	MaxTokens int `yaml:"max_tokens"` // used when the client sets no output cap
@@ -178,6 +196,10 @@ func (c *Config) applyDefaults() {
 	if c.Defaults.MaxTokens == 0 {
 		c.Defaults.MaxTokens = 1024
 	}
+	for name, r := range c.Routes {
+		setDefault(&r.Strategy, Priority)
+		c.Routes[name] = r
+	}
 	setDefault(&c.Retry.MaxAttempts, 3)
 	setDefault(&c.Retry.BackoffBase, 100*time.Millisecond)
 	setDefault(&c.Retry.BackoffMax, 2*time.Second)
@@ -186,6 +208,7 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.CircuitBreaker.Window, 30*time.Second)
 	setDefault(&c.CircuitBreaker.MinRequests, 10)
 	setDefault(&c.CircuitBreaker.FailureRate, 0.5)
+	setDefault(&c.CircuitBreaker.ConsecutiveFailures, 20)
 	setDefault(&c.CircuitBreaker.OpenDuration, 15*time.Second)
 	setDefault(&c.CircuitBreaker.HalfOpenProbes, 2)
 	if c.Timeouts.Connect == 0 {
@@ -239,6 +262,12 @@ func (c *Config) validate() error {
 	if c.Redis.FailureMode != "fail_open" && c.Redis.FailureMode != "fail_closed" {
 		return fmt.Errorf("redis.failure_mode must be fail_open or fail_closed")
 	}
+	if c.CircuitBreaker.ConsecutiveFailures < 0 {
+		return fmt.Errorf("circuit_breaker.consecutive_failures must be positive")
+	}
+	if c.CircuitBreaker.Shared && c.Redis.Addr == "" {
+		return fmt.Errorf("circuit_breaker.shared needs redis.addr")
+	}
 	if c.Budget.HoldTTL <= c.MaxRequestDuration() {
 		return fmt.Errorf("budget.hold_ttl %s must exceed the longest a request can run (%s)", c.Budget.HoldTTL, c.MaxRequestDuration())
 	}
@@ -284,6 +313,33 @@ func (c *Config) validate() error {
 				return fmt.Errorf("route %q: %w", name, err)
 			}
 		}
+		if err := r.checkStrategy(); err != nil {
+			return fmt.Errorf("route %q: %w", name, err)
+		}
+		if r.HedgeAfter < 0 {
+			return fmt.Errorf("route %q: hedge_after must be positive", name)
+		}
+	}
+	return nil
+}
+
+func (r Route) checkStrategy() error {
+	switch r.Strategy {
+	case Priority, LeastLatency:
+		if len(r.Weights) > 0 {
+			return fmt.Errorf("weights are only used by strategy %s", Weighted)
+		}
+	case Weighted:
+		if len(r.Weights) != len(r.Targets) {
+			return fmt.Errorf("strategy %s needs one weight per target", Weighted)
+		}
+		for _, w := range r.Weights {
+			if w <= 0 {
+				return fmt.Errorf("weights must be positive")
+			}
+		}
+	default:
+		return fmt.Errorf("unknown strategy %q (want %s, %s or %s)", r.Strategy, Priority, Weighted, LeastLatency)
 	}
 	return nil
 }

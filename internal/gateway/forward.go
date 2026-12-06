@@ -1,14 +1,17 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/danleong1/llm-gateway/internal/config"
 	"github.com/danleong1/llm-gateway/internal/openai"
 	"github.com/danleong1/llm-gateway/internal/providers"
 	"github.com/danleong1/llm-gateway/internal/router"
@@ -22,6 +25,7 @@ var (
 	errFirstTokenTimeout = errors.New("no first token before timeout")
 	errAttemptTimeout    = errors.New("attempt exceeded total timeout")
 	errClientGone        = errors.New("client disconnected")
+	errLostRace          = errors.New("cancelled: another attempt answered first")
 )
 
 // result is what a forwarded request produced, for settlement.
@@ -45,74 +49,172 @@ func (r result) tokens(estPrompt int) (in, out int) {
 	return estPrompt, (r.outChars + 3) / 4
 }
 
-// attemptPlan lists which target each attempt goes to: down the chain in order,
-// wrapping around if there are more attempts than targets, so a single-target
-// route still gets retries.
-func attemptPlan(targets, maxAttempts int) []int {
-	plan := make([]int, maxAttempts)
+// attemptPlan lists which target each attempt goes to. The route's strategy
+// picks the first target: the first in the chain (priority), one at random by
+// weight (weighted), or the fastest recently (least_latency). The rest of the
+// chain follows in configured order, and the plan wraps around if there are
+// more attempts than targets, so a single-target route still gets retries.
+func (g *Gateway) attemptPlan(rt route, stream bool) []int {
+	first := 0
+	switch rt.strategy {
+	case config.Weighted:
+		first = weightedPick(rt.weights, g.intN)
+	case config.LeastLatency:
+		first = fastestTarget(rt.targets, stream)
+	}
+	order := []int{first}
+	for i := range rt.targets {
+		if i != first {
+			order = append(order, i)
+		}
+	}
+	plan := make([]int, g.cfg.Retry.MaxAttempts)
 	for i := range plan {
-		plan[i] = i % targets
+		plan[i] = order[i%len(order)]
 	}
 	return plan
+}
+
+// weightedPick returns index i with probability weights[i] / sum(weights).
+func weightedPick(weights []int, intN func(int) int) int {
+	total := 0
+	for _, w := range weights {
+		total += w
+	}
+	r := intN(total)
+	for i, w := range weights {
+		if r < w {
+			return i
+		}
+		r -= w
+	}
+	return len(weights) - 1
+}
+
+// fastestTarget returns the first target that is due a latency measurement
+// (claiming it), or else the one with the lowest moving average.
+func fastestTarget(targets []target, stream bool) int {
+	for i, t := range targets {
+		if t.latency.Explore(stream) {
+			return i
+		}
+	}
+	fastest, lowest := 0, time.Duration(math.MaxInt64)
+	for i, t := range targets {
+		if avg, ok := t.latency.Average(stream); ok && avg < lowest {
+			fastest, lowest = i, avg
+		}
+	}
+	return fastest
+}
+
+// chargesRetryBudget reports whether the next attempt, to target idx, spends a
+// retry: the first move from a failed target to a different one is free, so a
+// healthy fallback serves whatever the primary fails, and upstream load before a
+// breaker opens is at most 2x. Retries of the same target and every attempt
+// after the second are charged.
+func chargesRetryBudget(attempts, idx, prev int) bool {
+	return attempts > 1 || attempts == 1 && idx == prev
 }
 
 // forward sends the request down the target chain until one attempt succeeds.
 //
 // A failed attempt moves on to the next target when the error is retryable
-// (5xx, 429, timeouts, connection errors), the retry budget allows it, and
-// nothing has been written to the client yet. Targets whose circuit breaker is
-// open are skipped without an attempt. Retrying the same target waits a
-// jittered backoff; moving to a different target does not.
-func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *openai.Request, targets []target, start time.Time) result {
+// (5xx, 429, timeouts, connection errors), the retry budget allows it
+// (chargesRetryBudget), and nothing has been written to the client yet.
+// Targets whose circuit breaker is open are skipped without an attempt.
+// Retrying the same target waits a jittered backoff; moving to a different
+// target does not.
+//
+// On a route with hedge_after, an attempt with no output after that long gets
+// a hedge: the next target in the plan, started alongside it and charged to the
+// retry budget. Whichever answers first is committed and the other cancelled.
+func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *openai.Request, rt route, start time.Time) result {
 	g.retries.OnRequest()
-	var lastErr error
-	prev := -1
-	attempts := 0
-	for _, idx := range attemptPlan(len(targets), g.cfg.Retry.MaxAttempts) {
-		t := &targets[idx]
-		if attempts > 0 && !g.retries.TryRetry() {
-			break
-		}
-		if !t.breaker.Allow() {
-			if attempts > 0 {
-				g.retries.Refund()
-			}
-			if lastErr == nil {
-				lastErr = fmt.Errorf("%s: circuit open", t.name)
-			}
-			continue
-		}
-		if attempts > 0 && idx == prev {
-			if !sleepCtx(ctx, router.Backoff(attempts, g.cfg.Retry.BackoffBase, g.cfg.Retry.BackoffMax)) {
-				t.breaker.Record(true) // not the target's fault
+	plan := g.attemptPlan(rt, req.Stream)
+	results := make(chan attemptResult, len(plan))
+	inflight := map[int]context.CancelCauseFunc{} // by attempt number
+	defer abandon(inflight, results)
+	launch := func(idx, attempt int) {
+		actx, cancel := context.WithCancelCause(ctx)
+		inflight[attempt] = cancel
+		go func() { results <- g.open(actx, req, &rt.targets[idx], attempt) }()
+	}
+
+	var lastErr, finalErr error
+	var hedge <-chan time.Time
+	next, prev, attempts := 0, -1, 0
+	for len(inflight) > 0 || next < len(plan) {
+		if len(inflight) == 0 {
+			idx := plan[next]
+			next++
+			t := &rt.targets[idx]
+			charged := chargesRetryBudget(attempts, idx, prev)
+			if charged && !g.retries.TryRetry() {
 				break
 			}
+			if !t.breaker.Allow() {
+				if charged {
+					g.retries.Refund()
+				}
+				if lastErr == nil {
+					lastErr = fmt.Errorf("%s: circuit open", t.name)
+				}
+				continue
+			}
+			if attempts > 0 && idx == prev {
+				if !sleepCtx(ctx, router.Backoff(attempts, g.cfg.Retry.BackoffBase, g.cfg.Retry.BackoffMax)) {
+					t.breaker.Record(true) // not the target's fault
+					break
+				}
+			}
+			attempts++
+			prev = idx
+			launch(idx, attempts)
+			if rt.hedgeAfter > 0 {
+				hedge = time.After(rt.hedgeAfter)
+			}
 		}
-		attempts++
-		prev = idx
 
-		var res result
-		var err error
-		var committed bool
-		if req.Stream {
-			res, err, committed = g.tryStream(ctx, w, req, t, attempts, start)
-		} else {
-			res, err, committed = g.tryComplete(ctx, w, req, t, attempts)
+		select {
+		case r := <-results:
+			delete(inflight, r.attempt)
+			if r.err == nil {
+				abandon(inflight, results)
+				res := g.commit(w, req, r, attempts, start)
+				res.attempts = attempts
+				return res
+			}
+			lastErr = r.err
+			switch {
+			case errors.Is(r.err, errClientGone):
+				return result{attempts: attempts}
+			case !providers.IsRetryable(r.err):
+				finalErr = cmp.Or(finalErr, r.err)
+			default:
+				g.m.Failovers.WithLabelValues(r.target.name).Inc()
+				g.log.Warn("upstream attempt failed", "target", r.target.name, "attempt", r.attempt, "err", r.err)
+			}
+			if finalErr != nil && len(inflight) == 0 {
+				writeUpstreamError(w, finalErr)
+				return result{attempts: attempts}
+			}
+		case <-hedge:
+			hedge = nil
+			if next == len(plan) || plan[next] == prev || !g.retries.TryRetry() {
+				continue
+			}
+			t := &rt.targets[plan[next]]
+			if !t.breaker.Allow() {
+				g.retries.Refund()
+				continue
+			}
+			g.m.Hedges.WithLabelValues(t.name).Inc()
+			attempts++
+			prev = plan[next]
+			next++
+			launch(prev, attempts)
 		}
-		res.attempts = attempts
-		if committed {
-			return res
-		}
-		lastErr = err
-		if errors.Is(err, errClientGone) {
-			return res
-		}
-		if !providers.IsRetryable(err) {
-			writeUpstreamError(w, err)
-			return res
-		}
-		g.m.Failovers.WithLabelValues(t.name).Inc()
-		g.log.Warn("upstream attempt failed", "target", t.name, "attempt", attempts, "err", err)
 	}
 
 	if attempts == 0 {
@@ -127,38 +229,56 @@ func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *opena
 	return result{attempts: attempts}
 }
 
-func (g *Gateway) tryComplete(ctx context.Context, w http.ResponseWriter, req *openai.Request, t *target, attempt int) (result, error, bool) {
-	ctx, done := g.startAttempt(ctx, t, attempt)
-	actx, cancel := context.WithTimeoutCause(ctx, g.cfg.Timeouts.Total, errAttemptTimeout)
-	defer cancel()
-
-	resp, err := t.provider.Chat(actx, &providers.Request{Model: t.model, Body: req})
-	if err != nil {
-		err = classify(ctx, actx, t, err)
-		t.breaker.Record(!providers.IsRetryable(err))
-		done(err)
-		return result{}, err, false
-	}
-	t.breaker.Record(true)
-	done(nil)
-	setRouteHeaders(w, t, attempt)
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(resp.Body)
-	return result{target: t, usage: resp.Usage}, nil, true
+// attemptResult is what one attempt reports to forward: output ready to commit,
+// or why there is none.
+type attemptResult struct {
+	target  *target
+	attempt int
+	reply   *reply // nil when err is set
+	err     error
 }
 
-// tryStream opens a stream and waits for its first chunk before committing to
-// this target. Until that first byte is sent to the client the attempt can
-// still fail over; after it, the response belongs to this target and a failure
-// can only be reported in-band as an SSE error event.
-func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *openai.Request, t *target, attempt int, start time.Time) (result, error, bool) {
-	ctx, done := g.startAttempt(ctx, t, attempt)
-	actx, cancel := context.WithTimeoutCause(ctx, g.cfg.Timeouts.Total, errAttemptTimeout)
-	defer cancel()
-	sctx, scancel := context.WithCancelCause(actx)
-	defer scancel(nil)
-	ttft := time.AfterFunc(g.cfg.Timeouts.FirstToken, func() { scancel(errFirstTokenTimeout) })
+// reply is an attempt's output that has not been written to the client yet: a
+// complete response, or an open stream and its first chunk.
+type reply struct {
+	resp *providers.Response
 
+	stream    providers.Stream
+	first     *providers.Chunk
+	ctx       context.Context // the attempt's, for classify while streaming
+	streamCtx context.Context
+	release   func() // closes the stream and ends its contexts
+}
+
+// open makes one upstream attempt and waits for its output without writing
+// anything to the client: a non-stream response in full, or a stream's first
+// chunk within timeouts.first_token. ctx is cancelled with errLostRace if
+// another attempt answers first. The breaker records every outcome here,
+// except a stream that opened: commitStream records it when the stream ends,
+// or abandon when it is discarded.
+func (g *Gateway) open(ctx context.Context, req *openai.Request, t *target, attempt int) attemptResult {
+	ctx, done := g.startAttempt(ctx, t, attempt, req.Stream)
+	failed := func(attemptCtx context.Context, err error) attemptResult {
+		err = classify(ctx, attemptCtx, t, err)
+		t.breaker.Record(!providers.IsRetryable(err))
+		done(err)
+		return attemptResult{target: t, attempt: attempt, err: err}
+	}
+	actx, cancel := context.WithTimeoutCause(ctx, g.cfg.Timeouts.Total, errAttemptTimeout)
+
+	if !req.Stream {
+		defer cancel()
+		resp, err := t.provider.Chat(actx, &providers.Request{Model: t.model, Body: req})
+		if err != nil {
+			return failed(actx, err)
+		}
+		t.breaker.Record(true)
+		done(nil)
+		return attemptResult{target: t, attempt: attempt, reply: &reply{resp: resp}}
+	}
+
+	sctx, scancel := context.WithCancelCause(actx)
+	ttft := time.AfterFunc(g.cfg.Timeouts.FirstToken, func() { scancel(errFirstTokenTimeout) })
 	st, err := t.provider.Stream(sctx, &providers.Request{Model: t.model, Body: req})
 	var first *providers.Chunk
 	if err == nil {
@@ -174,19 +294,56 @@ func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *ope
 		if st != nil {
 			st.Close()
 		}
-		err = classify(ctx, sctx, t, err)
-		t.breaker.Record(!providers.IsRetryable(err))
-		done(err)
-		return result{}, err, false
+		res := failed(sctx, err)
+		scancel(nil)
+		cancel()
+		return res
 	}
-	defer st.Close()
 	// The attempt's latency and outcome are measured to the first token: from
-	// here on the target is committed and only in-band errors remain.
+	// here on only in-band errors remain.
 	done(nil)
-	res := result{target: t, ttft: time.Since(start)}
-	telemetry.ObserveWithTrace(ctx, g.m.TTFT.WithLabelValues(t.name), res.ttft.Seconds())
+	return attemptResult{target: t, attempt: attempt, reply: &reply{
+		stream: st, first: first, ctx: ctx, streamCtx: sctx,
+		release: func() { st.Close(); scancel(nil); cancel() },
+	}}
+}
 
-	setRouteHeaders(w, t, attempt)
+// abandon cancels the attempts still in flight and, in the background, waits
+// for each to report, so that a stream which opened anyway is closed and
+// recorded in its breaker: its target answered, so as a success.
+func abandon(inflight map[int]context.CancelCauseFunc, results <-chan attemptResult) {
+	for n, cancel := range inflight {
+		cancel(errLostRace)
+		delete(inflight, n)
+		go func() {
+			if r := <-results; r.reply != nil && r.reply.stream != nil {
+				r.reply.release()
+				r.target.breaker.Record(true)
+			}
+		}()
+	}
+}
+
+// commit writes the winning attempt's output to the client. A non-stream
+// response is written whole; a stream commits on its first chunk.
+func (g *Gateway) commit(w http.ResponseWriter, req *openai.Request, r attemptResult, attempts int, start time.Time) result {
+	setRouteHeaders(w, r.target, attempts)
+	if r.reply.stream != nil {
+		return g.commitStream(w, req, r.target, r.reply, start)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(r.reply.resp.Body)
+	return result{target: r.target, usage: r.reply.resp.Usage}
+}
+
+// commitStream relays a stream from its first chunk. Once that first byte is
+// sent to the client the response belongs to this target, and a failure can
+// only be reported in-band as an SSE error event.
+func (g *Gateway) commitStream(w http.ResponseWriter, req *openai.Request, t *target, r *reply, start time.Time) result {
+	defer r.release()
+	res := result{target: t, ttft: time.Since(start)}
+	telemetry.ObserveWithTrace(r.ctx, g.m.TTFT.WithLabelValues(t.name), res.ttft.Seconds())
+
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -195,7 +352,7 @@ func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *ope
 	flusher, _ := w.(http.Flusher)
 
 	wantUsage := req.WantsUsage()
-	for chunk := first; ; {
+	for chunk := r.first; ; {
 		res.outChars += len(chunk.Text)
 		if chunk.Usage != nil {
 			res.usage = chunk.Usage
@@ -205,30 +362,34 @@ func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *ope
 			flush(flusher)
 		}
 
-		chunk, err = st.Next()
+		var err error
+		chunk, err = r.stream.Next()
 		if errors.Is(err, io.EOF) {
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			flush(flusher)
 			t.breaker.Record(true)
-			return res, nil, true
+			return res
 		}
 		if err != nil {
-			err = classify(ctx, sctx, t, err)
+			err = classify(r.ctx, r.streamCtx, t, err)
 			t.breaker.Record(!providers.IsRetryable(err))
 			if !errors.Is(err, errClientGone) {
 				writeStreamError(w, err)
 				flush(flusher)
 			}
-			return res, err, true
+			return res
 		}
 	}
 }
 
 // classify turns a failed attempt's error into what the retry loop acts on:
-// the client leaving is final, our own timeouts are retryable, and anything
-// else keeps the provider's classification.
-func classify(clientCtx, attemptCtx context.Context, t *target, err error) error {
-	if clientCtx.Err() != nil {
+// losing a hedge race and the client leaving are final, our own timeouts are
+// retryable, and anything else keeps the provider's classification.
+func classify(ctx, attemptCtx context.Context, t *target, err error) error {
+	if errors.Is(context.Cause(attemptCtx), errLostRace) {
+		return errLostRace
+	}
+	if ctx.Err() != nil {
 		return errClientGone
 	}
 	if cause := context.Cause(attemptCtx); errors.Is(cause, errFirstTokenTimeout) || errors.Is(cause, errAttemptTimeout) {
@@ -241,8 +402,9 @@ func classify(clientCtx, attemptCtx context.Context, t *target, err error) error
 }
 
 // startAttempt opens a span for one upstream attempt and returns a function
-// that records its outcome in the span and in attempt metrics.
-func (g *Gateway) startAttempt(ctx context.Context, t *target, attempt int) (context.Context, func(error)) {
+// that records its outcome in the span and in attempt metrics, and the latency
+// of a successful attempt for least_latency routing.
+func (g *Gateway) startAttempt(ctx context.Context, t *target, attempt int, stream bool) (context.Context, func(error)) {
 	ctx, span := g.tracer.Start(ctx, "upstream.attempt", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
 		attribute.String("gen_ai.system", t.provider.Name()),
 		attribute.String("gen_ai.request.model", t.model),
@@ -251,11 +413,14 @@ func (g *Gateway) startAttempt(ctx context.Context, t *target, attempt int) (con
 	))
 	begin := time.Now()
 	return ctx, func(err error) {
+		took := time.Since(begin)
 		outcome := attemptOutcome(err)
 		g.m.Attempts.WithLabelValues(t.name, outcome).Inc()
-		g.m.AttemptDuration.WithLabelValues(t.name, outcome).Observe(time.Since(begin).Seconds())
+		g.m.AttemptDuration.WithLabelValues(t.name, outcome).Observe(took.Seconds())
 		span.SetAttributes(attribute.String("gateway.outcome", outcome))
-		if err != nil {
+		if err == nil {
+			t.latency.Observe(stream, took)
+		} else {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, outcome)
 		}
@@ -269,6 +434,8 @@ func attemptOutcome(err error) string {
 		return "success"
 	case errors.Is(err, errClientGone):
 		return "client_gone"
+	case errors.Is(err, errLostRace):
+		return "lost_race"
 	case providers.IsRetryable(err):
 		return "retryable_error"
 	default:
@@ -276,11 +443,11 @@ func attemptOutcome(err error) string {
 	}
 }
 
-func setRouteHeaders(w http.ResponseWriter, t *target, attempt int) {
+func setRouteHeaders(w http.ResponseWriter, t *target, attempts int) {
 	h := w.Header()
 	h.Set("X-Gateway-Provider", t.provider.Name())
 	h.Set("X-Gateway-Model", t.name)
-	h.Set("X-Gateway-Attempts", strconv.Itoa(attempt))
+	h.Set("X-Gateway-Attempts", strconv.Itoa(attempts))
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

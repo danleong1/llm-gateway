@@ -26,20 +26,20 @@ How a chat request moves through the gateway, which package does what, and which
    - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`, and `setRateLimitHeaders` reports what is left. 429 on rejection.
    - `holdBudget` reserves `estCostMicros` with `budget.Monthly.Reserve`. 402 on rejection, and `admit` refunds the TPM charge.
    - Redis errors in either step go to `redisDown`, which applies `redis.failure_mode`.
-7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`. Per attempt: spend a retry with `RetryBudget.TryRetry` (after the first), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then call `tryComplete` or `tryStream`. A committed attempt returns; otherwise `classify` decides whether to try again.
+7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`, whose first target is chosen by the route's strategy. Per attempt: spend a retry with `RetryBudget.TryRetry` if `chargesRetryBudget` says so (not for the first attempt, nor for the first move to a different target), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then run `open` in its own goroutine, which waits for the attempt's output (a full response, or a stream's first chunk) without writing to the client. On a route with `hedge_after`, an attempt with no output by then gets a hedge: the next target in the plan, started alongside it. The first attempt with output is written by `commit` (`commitStream` relays a stream); `abandon` cancels the other. Otherwise `classify` decides whether to try again.
 8. **Settle.** `settle` runs with a context detached from the client (`context.WithoutCancel`, 2s timeout). It takes usage from `result.tokens`, prices it with `pricing.Table.Micros`, refunds or charges the TPM difference with `refundTokens`, and calls `Monthly.Settle` on the hold.
 
 ## Package map
 
 | Package | Responsibility |
 |---|---|
-| `cmd/gateway` | Loads config, starts tracing, connects Redis. With `store: postgres` it also opens Postgres (`$DATABASE_URL`), migrates, creates usage partitions and inserts the config file's teams and keys that are not there yet (a first-boot seed; existing rows are never overwritten). Runs the hold sweeper, and with a store the ledger writer, budget reconciler and partition job; serves; drains on SIGTERM (30s), then stops the jobs, flushes the ledger and closes Postgres and Redis, in that order. Flag: `-config`; env `GATEWAY_ADMIN_TOKEN` enables `/admin`. |
+| `cmd/gateway` | Loads config, starts tracing, connects Redis. With `store: postgres` it also opens Postgres (`$DATABASE_URL`), migrates, creates usage partitions and inserts the config file's teams and keys that are not there yet (a first-boot seed; existing rows are never overwritten). Runs the hold sweeper and the shared-breaker subscriber, and with a store the ledger writer, budget reconciler and partition job; serves; drains on SIGTERM (30s), then stops the jobs, flushes the ledger and closes Postgres and Redis, in that order. Flag: `-config`; env `GATEWAY_ADMIN_TOKEN` enables `/admin`. |
 | `cmd/mock-provider` | OpenAI-compatible fake with runtime faults at `/admin/faults`. Flag: `-addr` (default `:9000`). |
 | `cmd/gwctl` | `genkey` and `hash <key>`; `team create\|list`, `key create\|revoke`, `usage` against the admin API (`-url`/`GATEWAY_URL`, `-token`/`GATEWAY_ADMIN_TOKEN`). |
 | `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |
 | `internal/ratelimit` | Token buckets in Redis via `take.lua` and `adjust.lua`. [README](../internal/ratelimit/README.md) |
 | `internal/budget` | Monthly reserve-then-settle budgets in Redis. [README](../internal/budget/README.md) |
-| `internal/router` | `Breaker`, `RetryBudget`, `Backoff`. [README](../internal/router/README.md) |
+| `internal/router` | `Breaker`, `RetryBudget`, `Backoff`, `Latency`. [README](../internal/router/README.md) |
 | `internal/providers` | `Provider` and `Stream` interfaces, `*providers.Error` classification, `SSEReader`. |
 | `internal/providers/openaicompat` | Pass-through adapter for OpenAI, Ollama and the mock. |
 | `internal/providers/anthropic` | Translates OpenAI chat to the Messages API and back, including streams. |
@@ -64,7 +64,7 @@ One rule, one function. Extend the owner; do not write a second version.
 | Which teams exist (sweeper, reconciler) | `Gateway.teamIDs` |
 | How a key is hashed | `auth.HashKey` |
 | May this key use this model? | `auth.Principal.Allows` |
-| Which targets does a model name map to? | `Gateway.resolve` |
+| Which targets does a model name map to, with which strategy? | `Gateway.resolve` |
 | Which concrete `provider/model` targets exist at all | `config.Config.Targets` |
 | Prompt token estimate | `openai.Request.EstimatePromptTokens` |
 | Output token cap | `openai.Request.MaxOutputTokens`, falling back to `defaults.max_tokens` in `serveChat` |
@@ -81,13 +81,17 @@ One rule, one function. Extend the owner; do not write a second version.
 | How long a hold lives (default and floor) | `config.Config.MaxRequestDuration` |
 | Tokens and micro-dollars to charge | `result.tokens`, `pricing.Table.Micros` |
 | What happens when Redis is down during admission | `redisDown` |
-| Which target each attempt goes to | `attemptPlan` |
+| Which target each attempt goes to (`priority`, `weighted`, `least_latency`) | `attemptPlan` |
+| A target's recent latency, and when to measure it again | `router.Latency`, fed by `startAttempt` |
+| Does this attempt spend a retry? (the first move to a different target is free) | `chargesRetryBudget` |
 | May we retry at all? | `router.RetryBudget.TryRetry` |
 | How long to wait before retrying the same target | `router.Backoff` |
 | May this target take traffic now? | `router.Breaker.Allow` |
 | Did the target fail? | `router.Breaker.Record` |
+| Open a breaker because another replica's opened (`circuit_breaker.shared`) | `Gateway.publishTrip` → Redis pub/sub → `Gateway.ShareBreakers` → `router.Breaker.OpenFor` |
 | Is an error retryable? | `classify`, on top of `providers.IsRetryable` and `providers.RetryableStatus` |
-| When a stream commits to a target | `tryStream` (first chunk received before `timeouts.first_token`) |
+| When a stream commits to a target | `open` (first chunk received before `timeouts.first_token`), then `commitStream` |
+| Whether to hedge, and which attempt wins | `forward` (first with output; `abandon` cancels and records the loser) |
 | How long one write to the client may block | `deadlineWriter` (`timeouts.client_write`) |
 | Client-facing error body | `openai.WriteError`; in-band after commit: `writeStreamError` |
 | Upstream 4xx pass-through, adapter rejections | `writeUpstreamError` |
@@ -109,3 +113,5 @@ One rule, one function. Extend the owner; do not write a second version.
 | `budget:{<team>}:<YYYY-MM>:hold_amounts` | same | Hash request ID → held micro-dollars, the amount `settleSrc` or `sweepSrc` releases. |
 
 The `{<team>}` hash tag keeps every key a script touches on one Redis Cluster slot.
+
+With `circuit_breaker.shared`, replicas also use the pub/sub channel `gateway:breaker:open` (JSON `{target, open_ms, replica}`, written by `publishTrip`, read by `ShareBreakers`). Nothing is stored.
