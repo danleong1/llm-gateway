@@ -133,12 +133,20 @@ func (r *Request) MaxOutputTokens() int {
 }
 
 // EstimatePromptTokens approximates the prompt size before calling a provider,
-// at roughly four characters per token plus per-message overhead. Exact counts
-// differ per tokenizer; the estimate is reconciled with real usage afterwards.
+// at roughly four characters per token plus per-message overhead, counting
+// tool definitions and tool calls as well as text. Exact counts differ per
+// tokenizer; the estimate is reconciled with real usage afterwards.
 func (r *Request) EstimatePromptTokens() int {
 	n := 3
 	for _, m := range r.Messages {
-		n += 4 + len(m.Text())/4
+		chars := len(m.Text()) + len(m.ToolCallID)
+		for _, call := range m.ToolCalls {
+			chars += len(call.ID) + len(call.Function.Name) + len(call.Function.Arguments)
+		}
+		n += 4 + chars/4
+	}
+	for _, t := range r.Tools {
+		n += (len(t.Function.Name) + len(t.Function.Description) + len(t.Function.Parameters)) / 4
 	}
 	return n
 }

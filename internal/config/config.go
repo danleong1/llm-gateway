@@ -111,9 +111,10 @@ type Defaults struct {
 }
 
 type Timeouts struct {
-	Connect    time.Duration `yaml:"connect"`
-	FirstToken time.Duration `yaml:"first_token"`
-	Total      time.Duration `yaml:"total"`
+	Connect     time.Duration `yaml:"connect"`
+	FirstToken  time.Duration `yaml:"first_token"`
+	Total       time.Duration `yaml:"total"`
+	ClientWrite time.Duration `yaml:"client_write"` // longest one write to the client may block
 }
 
 func Load(path string) (*Config, error) {
@@ -167,15 +168,17 @@ func (c *Config) applyDefaults() {
 	if c.Timeouts.Total == 0 {
 		c.Timeouts.Total = 120 * time.Second
 	}
+	setDefault(&c.Timeouts.ClientWrite, 30*time.Second)
 	setDefault(&c.Budget.HoldTTL, c.MaxRequestDuration()+time.Minute)
 	setDefault(&c.Budget.SweepInterval, 30*time.Second)
 }
 
 // MaxRequestDuration is the longest a request can spend forwarding: every
-// attempt runs to timeouts.total, with the longest backoff between them.
+// attempt runs to timeouts.total, with the longest backoff between them, and
+// the last write to a client that stopped reading waits timeouts.client_write.
 func (c *Config) MaxRequestDuration() time.Duration {
 	attempts := time.Duration(c.Retry.MaxAttempts)
-	return attempts*c.Timeouts.Total + (attempts-1)*c.Retry.BackoffMax
+	return attempts*c.Timeouts.Total + (attempts-1)*c.Retry.BackoffMax + c.Timeouts.ClientWrite
 }
 
 func setDefault[T comparable](v *T, def T) {

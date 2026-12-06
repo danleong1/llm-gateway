@@ -60,7 +60,9 @@ func run(configPath string, log *slog.Logger) error {
 		Addr:              cfg.Listen,
 		Handler:           gw.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		// No WriteTimeout: streamed completions can legitimately run for minutes.
+		// Each write is bounded by timeouts.client_write instead.
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

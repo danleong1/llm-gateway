@@ -23,7 +23,7 @@ type Response struct {
 // Chunk is one streaming event, already in OpenAI chat.completion.chunk shape.
 type Chunk struct {
 	Data      []byte
-	Text      string        // content text carried by this chunk, for usage estimates
+	Text      string        // content and tool-call argument text in this chunk, for usage estimates
 	Usage     *openai.Usage // set on the chunk that reports final usage
 	UsageOnly bool          // the chunk has no choices, only usage
 }

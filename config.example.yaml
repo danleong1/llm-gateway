@@ -28,7 +28,8 @@ redis:
 budget:
   sweep_interval: 30s
   # hold_ttl defaults to the longest a request can run (timeouts.total ×
-  # retry.max_attempts, plus backoff_max between attempts) plus 1m: 7m4s here.
+  # retry.max_attempts, plus backoff_max between attempts and one
+  # timeouts.client_write) plus 1m: 7m34s here.
   # A value not above that worst case is rejected.
 
 # Logical model names clients can request, each an ordered fallback chain.
@@ -59,6 +60,7 @@ timeouts:
   connect: 2s
   first_token: 30s # generous: Ollama may need to load the model on first use
   total: 120s
+  client_write: 30s # a client that cannot take one write in this long is cut off
 
 # USD per 1M tokens, keyed by provider/model. Unlisted targets (e.g. local
 # Ollama models) cost nothing. Prices are illustrative; check current rates.

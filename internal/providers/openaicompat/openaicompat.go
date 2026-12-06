@@ -125,7 +125,8 @@ func (s *stream) Next() (*providers.Chunk, error) {
 	var c struct {
 		Choices []struct {
 			Delta struct {
-				Content string `json:"content"`
+				Content   string                 `json:"content"`
+				ToolCalls []openai.ToolCallDelta `json:"tool_calls"`
 			} `json:"delta"`
 		} `json:"choices"`
 		Usage *openai.Usage `json:"usage"`
@@ -142,6 +143,9 @@ func (s *stream) Next() (*providers.Chunk, error) {
 	chunk := &providers.Chunk{Data: data, Usage: c.Usage, UsageOnly: len(c.Choices) == 0 && c.Usage != nil}
 	for _, ch := range c.Choices {
 		chunk.Text += ch.Delta.Content
+		for _, call := range ch.Delta.ToolCalls {
+			chunk.Text += call.Function.Arguments
+		}
 	}
 	return chunk, nil
 }

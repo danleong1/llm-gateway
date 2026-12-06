@@ -9,7 +9,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 | `gateway.go` | `New` (builds every allowed target and its breaker), `Handler`, `serveReady`, `serveModels`, `resolve`, `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
-| `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers |
+| `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
 | `holds.go` | `SweepHolds`, the periodic release of expired budget holds |
 
@@ -27,17 +27,18 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 ## Forwarding invariants
 
 1. **`attemptPlan` wraps the chain** (`a, b, a, ...`) up to `retry.max_attempts`, so a single-target route still gets retries.
-2. **Only retryable errors move on.** 5xx, 408, 429, 529, transport errors and our own timeouts. A non-retryable upstream 4xx is passed through with its status by `writeUpstreamError`.
+2. **Only retryable errors move on.** 5xx, 408, 429, 529, transport errors and our own timeouts. A non-retryable upstream 4xx is passed through with its status by `writeUpstreamError` as `upstream_error`. A request the adapter rejects before calling upstream (a `*providers.Error` with `Type` set, such as an untranslatable Anthropic tool request) is returned with that type and the adapter's message alone, for example 400 `invalid_request_error`.
 3. **Open breakers are skipped without an attempt.** If no attempt was made at all, the client gets 503 `no_healthy_providers` with `Retry-After`.
 4. **A non-stream response commits when it is written.** Nothing is written to the client until an attempt succeeds.
 5. **A stream commits on its first chunk.** `tryStream` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
 6. **A client disconnect is final.** The request context cancels the upstream call; `classify` returns `errClientGone`; no further attempts, and the breaker records success. A stream settles with the output produced so far (`result.tokens`).
 7. **Each attempt is bounded by `timeouts.total`.** Attempt latency and outcome for streams are measured to the first token.
+8. **Each write to the client is bounded by `timeouts.client_write`.** `serveChat` wraps the writer in `deadlineWriter`, which refreshes the connection's write deadline before every write and flush. A client that stays connected but stops reading fails a write, which cancels the request context: from there it is a client disconnect (6), so the request settles well before `budget.hold_ttl`. The bound is per write, so long streams to a reading client are unaffected.
 
 ## Observability invariants
 
 - Metric labels come from config or fixed sets: team, route or target name, status, outcome, direction. `rl.model` is set only after `resolve` succeeds.
-- **`resolve` accepts only routes and `config.Targets`** (every route's targets plus each provider's `models`). Any other `provider/model` is 404 `model_not_found`, so a caller cannot mint new target or model labels or breakers. `New` builds every target and its breaker up front; `/v1/models` lists the same set.
+- **`resolve` accepts only routes and `config.Targets`** (every route's targets plus each provider's `models`). Any other `provider/model` is 404 `model_not_found`, so a caller cannot mint new target or model labels or breakers. `New` builds every target and its breaker up front; `/v1/models` lists the same set, narrowed to what the caller's key allows (`Principal.Allows`), and returns 401 without a valid key.
 - The access log records IDs, tokens and cost. Never prompt or completion text, never the bearer key.
 
 ## Tests
@@ -50,6 +51,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 `failover_test.go`:
 
 - `TestFailsOverOnRetryableError`, `TestDoesNotFailOverOnClientError`
+- `TestAdapterRejectionIsInvalidRequest`: an Anthropic translation failure is 400 `invalid_request_error`, never reaches the upstream.
 - `TestStreamFailsOverBeforeFirstToken`, `TestMidStreamFailureIsReportedInBand`
 - `TestCircuitOpensAndSkipsTarget`, `TestAllTargetsFail`
 
@@ -57,6 +59,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 - `TestUnlistedConcreteModelIsNotFound`: route targets and provider `models` resolve; anything else is 404, never reaches an upstream and never becomes a label.
 - `TestModelsListsRoutesAndAllowedTargets`
+- `TestModelsRequiresKeyAndFollowsItsAllowlist`: no or wrong key is 401; a key with an allowlist sees only its resolvable models.
 
 `holds_test.go`:
 
@@ -65,6 +68,8 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 `disconnect_test.go`:
 
 - `TestClientDisconnectCancelsUpstreamAndSettlesPartialOutput`: the client hangs up after the first chunk; the upstream sees its request cancelled and the hold settles at the estimated prompt plus the streamed output.
+- `TestStreamOutlastingClientWriteTimeoutCompletes`: a stream longer than `timeouts.client_write` completes while the client reads.
+- `TestClientThatStopsReadingIsCutOffAndSettles`: a connected client that stops reading is cut off after `timeouts.client_write`; the upstream is cancelled and the hold settles.
 
 `redis_test.go` (miniredis closed mid-test):
 

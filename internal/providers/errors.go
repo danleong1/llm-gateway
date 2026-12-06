@@ -17,6 +17,7 @@ type Error struct {
 	Provider   string
 	Status     int // upstream HTTP status; 0 for transport errors
 	Message    string
+	Type       string // OpenAI error type, set only when the adapter rejected the request itself
 	RetryAfter time.Duration
 	Retryable  bool
 }

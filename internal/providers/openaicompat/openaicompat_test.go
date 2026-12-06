@@ -77,6 +77,41 @@ func TestStreamRewritesModelAndRequestsUsage(t *testing.T) {
 	}
 }
 
+// Tool-call argument fragments are output too: if the stream breaks before the
+// usage chunk, they are what the gateway estimates completion tokens from.
+func TestStreamCountsToolCallArgumentsAsText(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"On it."}}]}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":""}}]}}]}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":"}}]}}]}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"paris\"}"}}]}}]}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	p := New("test", srv.URL, "", srv.Client())
+	st, err := p.Stream(context.Background(), &providers.Request{Model: "m", Body: mustParse(t, `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var text string
+	for {
+		c, err := st.Next()
+		if err != nil {
+			if !providers.IsRetryable(err) {
+				t.Fatalf("want the retryable broken-stream error, got %v", err)
+			}
+			break
+		}
+		text += c.Text
+	}
+	if want := `On it.{"q":"paris"}`; text != want {
+		t.Errorf("text = %q, want %q", text, want)
+	}
+}
+
 func TestChatClassifiesErrors(t *testing.T) {
 	for _, tc := range []struct {
 		status    int
