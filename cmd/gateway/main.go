@@ -14,6 +14,7 @@ import (
 
 	"github.com/danleong1/llm-gateway/internal/config"
 	"github.com/danleong1/llm-gateway/internal/gateway"
+	"github.com/redis/go-redis/v9"
 )
 
 func main() {
@@ -32,7 +33,14 @@ func run(configPath string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	gw, err := gateway.New(cfg, log)
+	opts := gateway.Options{Logger: log}
+	if cfg.Redis.Addr != "" {
+		opts.Redis = redis.NewClient(&redis.Options{Addr: cfg.Redis.Addr})
+		defer opts.Redis.Close()
+	} else {
+		log.Warn("redis.addr not set: rate limits and budgets are disabled")
+	}
+	gw, err := gateway.New(cfg, opts)
 	if err != nil {
 		return err
 	}

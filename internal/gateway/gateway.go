@@ -16,6 +16,8 @@ import (
 	"github.com/danleong1/llm-gateway/internal/providers"
 	"github.com/danleong1/llm-gateway/internal/providers/anthropic"
 	"github.com/danleong1/llm-gateway/internal/providers/openaicompat"
+	"github.com/danleong1/llm-gateway/internal/ratelimit"
+	"github.com/redis/go-redis/v9"
 )
 
 const maxBodyBytes = 10 << 20
@@ -24,10 +26,17 @@ type Gateway struct {
 	cfg       *config.Config
 	auth      *auth.Authenticator
 	providers map[string]providers.Provider
+	limiter   *ratelimit.Limiter // nil when Redis is not configured
 	log       *slog.Logger
 }
 
-func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
+// Options carries the gateway's external dependencies.
+type Options struct {
+	Redis  *redis.Client // optional; without it there are no rate limits or budgets
+	Logger *slog.Logger
+}
+
+func New(cfg *config.Config, opts Options) (*Gateway, error) {
 	authn, err := auth.New(cfg.Teams)
 	if err != nil {
 		return nil, err
@@ -44,7 +53,11 @@ func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
 			return nil, fmt.Errorf("provider %q: unsupported type %q", name, pc.Type)
 		}
 	}
-	return &Gateway{cfg: cfg, auth: authn, providers: ps, log: log}, nil
+	g := &Gateway{cfg: cfg, auth: authn, providers: ps, log: opts.Logger}
+	if opts.Redis != nil {
+		g.limiter = ratelimit.New(opts.Redis)
+	}
+	return g, nil
 }
 
 // newHTTPClient returns one shared, pooled client for all upstream calls. There is
