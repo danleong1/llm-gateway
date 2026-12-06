@@ -41,7 +41,9 @@ Dev keys and teams (in `deploy/gateway.yaml`, stored as sha256 hashes):
 LABEL=final ./loadtest/run.sh overhead ratelimit
 RATES=4000,5000 STAGE=20s LABEL=saturation-final ./loadtest/run.sh overhead
 GW1=http://localhost:8000 RATES=1000 LABEL=lb-final ./loadtest/run.sh overhead   # through the load balancer
-``` A threshold failure makes k6 exit non-zero; `run.sh` carries on with the other tests and exits 1 at the end.
+```
+
+A threshold failure makes k6 exit non-zero; `run.sh` carries on with the other tests and exits 1 at the end.
 
 Each script also runs on its own with `k6 run`, as shown below. Scripts that change mock faults restore the previous faults in `teardown`.
 
