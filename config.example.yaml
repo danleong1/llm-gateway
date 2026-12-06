@@ -13,11 +13,16 @@ providers:
     type: anthropic
     base_url: https://api.anthropic.com
     api_key_env: ANTHROPIC_API_KEY
+  mock:
+    type: openai # cmd/mock-provider, with runtime fault injection
+    base_url: http://localhost:9000/v1
 
 # Logical model names clients can request, each an ordered fallback chain.
 routes:
   local:
     targets: [ollama/llama3.2]
+  demo:
+    targets: [mock/mock-large, ollama/llama3.2]
 
 defaults:
   max_tokens: 1024
