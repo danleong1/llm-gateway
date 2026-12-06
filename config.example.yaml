@@ -1,0 +1,24 @@
+# Example gateway config for local development.
+listen: ":8080"
+
+providers:
+  ollama:
+    type: openai # Ollama exposes an OpenAI-compatible API
+    base_url: http://localhost:11434/v1
+  openai:
+    type: openai
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+
+# Logical model names clients can request, each an ordered fallback chain.
+routes:
+  local:
+    targets: [ollama/llama3.2]
+
+defaults:
+  max_tokens: 1024
+
+timeouts:
+  connect: 2s
+  first_token: 30s # generous: Ollama may need to load the model on first use
+  total: 120s
