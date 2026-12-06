@@ -1,0 +1,53 @@
+# Local stack: gateway, mock provider, Redis, Prometheus, Grafana, Jaeger.
+# Ollama runs natively on the host (for GPU access) and is reached at
+# host.docker.internal:11434.
+name: llm-gateway
+
+services:
+  gateway:
+    build: ..
+    command: ["-config", "/etc/gateway/gateway.yaml"]
+    ports: ["8080:8080"]
+    volumes: ["./gateway.yaml:/etc/gateway/gateway.yaml:ro"]
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on: [redis, mock, jaeger]
+
+  mock:
+    build: ..
+    entrypoint: ["/usr/local/bin/mock-provider"]
+    ports: ["9000:9000"]
+
+  redis:
+    image: redis:8.0-alpine
+    ports: ["6380:6379"]
+
+  prometheus:
+    image: prom/prometheus:v3.4.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --enable-feature=exemplar-storage
+    ports: ["9090:9090"]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+
+  grafana:
+    image: grafana/grafana:12.0.0
+    ports: ["3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus, jaeger]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.6.0
+    ports: ["16686:16686"]

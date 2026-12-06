@@ -1,0 +1,74 @@
+# Gateway config for the docker compose stack.
+listen: ":8080"
+
+providers:
+  ollama:
+    type: openai
+    base_url: http://host.docker.internal:11434/v1
+  mock:
+    type: openai
+    base_url: http://mock:9000/v1
+  openai:
+    type: openai
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+  anthropic:
+    type: anthropic
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+
+redis:
+  addr: redis:6379
+  failure_mode: fail_open
+
+routes:
+  local:
+    targets: [ollama/llama3.2]
+  # Primary is the mock (inject faults into it); Ollama is the fallback.
+  demo:
+    targets: [mock/mock-large, ollama/llama3.2]
+
+pricing:
+  mock/mock-large: { input: 3.00, output: 15.00 }
+  anthropic/claude-haiku-5-5: { input: 1.00, output: 5.00 }
+
+defaults:
+  max_tokens: 512
+
+timeouts:
+  connect: 2s
+  first_token: 30s
+  total: 120s
+
+retry:
+  max_attempts: 3
+  backoff_base: 100ms
+  backoff_max: 2s
+  budget_ratio: 0.2
+  budget_burst: 10
+
+circuit_breaker:
+  window: 30s
+  min_requests: 5
+  failure_rate: 0.5
+  open_duration: 15s
+  half_open_probes: 2
+
+# Local-dev keys: gw-dev-search, gw-dev-support
+teams:
+  - id: search
+    rpm: 120
+    tpm: 200000
+    monthly_budget_usd: 1.00
+    soft_limit_pct: 80
+    keys:
+      - id: search-dev
+        hash: sha256:829df1c39793d96d04efadadb3f402bc1760ef3da04b55f80563b9f4eef26249
+  - id: support
+    rpm: 30
+    tpm: 20000
+    keys:
+      - id: support-dev
+        hash: sha256:3be07b23ca32d803c7ed0b049677a27b72208d042d0e6fa938b57ed894542140
+        rpm: 10
+        models: [local, demo]

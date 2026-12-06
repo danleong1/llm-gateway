@@ -1,0 +1,35 @@
+# SLO: 99.5% of requests succeed (non-5xx). Multi-window burn-rate alerts
+# (Google SRE workbook): page when the error budget burns 14.4x too fast over
+# 1h (and still over 5m), ticket at 6x over 6h (and still over 30m).
+groups:
+  - name: gateway-slo
+    rules:
+      - record: gateway:error_ratio:rate5m
+        expr: (sum(rate(gateway_requests_total{status=~"5.."}[5m])) or vector(0)) / clamp_min(sum(rate(gateway_requests_total[5m])), 1e-9)
+      - record: gateway:error_ratio:rate30m
+        expr: (sum(rate(gateway_requests_total{status=~"5.."}[30m])) or vector(0)) / clamp_min(sum(rate(gateway_requests_total[30m])), 1e-9)
+      - record: gateway:error_ratio:rate1h
+        expr: (sum(rate(gateway_requests_total{status=~"5.."}[1h])) or vector(0)) / clamp_min(sum(rate(gateway_requests_total[1h])), 1e-9)
+      - record: gateway:error_ratio:rate6h
+        expr: (sum(rate(gateway_requests_total{status=~"5.."}[6h])) or vector(0)) / clamp_min(sum(rate(gateway_requests_total[6h])), 1e-9)
+
+      - alert: GatewayErrorBudgetFastBurn
+        expr: gateway:error_ratio:rate1h > 14.4 * 0.005 and gateway:error_ratio:rate5m > 14.4 * 0.005
+        labels: { severity: page }
+        annotations: { summary: "Gateway is burning its error budget 14x too fast" }
+
+      - alert: GatewayErrorBudgetSlowBurn
+        expr: gateway:error_ratio:rate6h > 6 * 0.005 and gateway:error_ratio:rate30m > 6 * 0.005
+        labels: { severity: ticket }
+        annotations: { summary: "Gateway error budget burning 6x too fast" }
+
+      - alert: GatewayCircuitOpen
+        expr: max by (target) (gateway_circuit_state) == 1
+        for: 2m
+        labels: { severity: ticket }
+        annotations: { summary: "Circuit for {{ $labels.target }} has been open for 2m" }
+
+      - alert: TeamBudgetNearlySpent
+        expr: gateway_budget_used_ratio > 0.9
+        labels: { severity: info }
+        annotations: { summary: "Team {{ $labels.team }} has used over 90% of its monthly budget" }
