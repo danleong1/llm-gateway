@@ -25,6 +25,11 @@ type Config struct {
 	Budget    Budget                    `yaml:"budget"`
 	Pricing   pricing.Table             `yaml:"pricing"` // keyed by "provider/model"
 
+	// Store is where teams and keys live: "config" (this file only) or
+	// "postgres" (seeded from this file, managed with the admin API).
+	Store    string   `yaml:"store"`
+	Postgres Postgres `yaml:"postgres"`
+
 	Retry          Retry          `yaml:"retry"`
 	CircuitBreaker CircuitBreaker `yaml:"circuit_breaker"`
 }
@@ -58,20 +63,41 @@ type Budget struct {
 	SweepInterval time.Duration `yaml:"sweep_interval"` // how often each replica releases expired holds
 }
 
+// Postgres configures the store when store is "postgres".
+type Postgres struct {
+	URLEnv      string        `yaml:"url_env"`       // environment variable holding the connection URL
+	KeyCacheTTL time.Duration `yaml:"key_cache_ttl"` // how long a replica trusts a looked-up key; at most MaxKeyCacheTTL
+
+	LedgerQueue         int           `yaml:"ledger_queue"`          // usage rows waiting to be written; more are dropped
+	LedgerBatch         int           `yaml:"ledger_batch"`          // rows per insert
+	LedgerFlushInterval time.Duration `yaml:"ledger_flush_interval"` // longest a row waits for a partial batch
+
+	ReconcileInterval time.Duration `yaml:"reconcile_interval"` // how often Redis budget spend is checked against the ledger
+}
+
+// MaxKeyCacheTTL bounds key_cache_ttl, and so how long a revoked key can
+// still be used on a replica that did not revoke it.
+const MaxKeyCacheTTL = 60 * time.Second
+
+// URL reads the Postgres connection URL from the environment variable named in config.
+func (p Postgres) URL() string { return os.Getenv(p.URLEnv) }
+
 // Team owns API keys. Its limits are shared by all of its keys.
 type Team struct {
 	ID  string `yaml:"id"`
 	RPM int    `yaml:"rpm"` // requests per minute; 0 = unlimited
 	TPM int    `yaml:"tpm"` // tokens per minute; 0 = unlimited
 
-	MonthlyBudgetUSD float64 `yaml:"monthly_budget_usd"` // 0 = unlimited
-	SoftLimitPct     int     `yaml:"soft_limit_pct"`     // warn once spend passes this share
+	MonthlyBudgetUSD    float64 `yaml:"monthly_budget_usd"` // 0 = unlimited; Parse converts it to MonthlyBudgetMicros
+	MonthlyBudgetMicros int64   `yaml:"-"`                  // the limit admission enforces; set directly by the store
+	SoftLimitPct        int     `yaml:"soft_limit_pct"`     // warn once spend passes this share
 
 	Keys []Key `yaml:"keys"`
 }
 
-// BudgetMicros is the monthly budget in micro-dollars.
-func (t *Team) BudgetMicros() int64 { return int64(math.Round(t.MonthlyBudgetUSD * 1_000_000)) }
+// usdToMicros converts a configured dollar amount to micro-dollars, rounding
+// so that cents convert exactly.
+func usdToMicros(usd float64) int64 { return int64(math.Round(usd * 1_000_000)) }
 
 // Key is a virtual API key. Only its SHA-256 hash is stored.
 type Key struct {
@@ -132,6 +158,9 @@ func Parse(raw []byte) (*Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	for i := range c.Teams {
+		c.Teams[i].MonthlyBudgetMicros = usdToMicros(c.Teams[i].MonthlyBudgetUSD)
+	}
 	c.applyDefaults()
 	if err := c.validate(); err != nil {
 		return nil, err
@@ -171,6 +200,13 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.Timeouts.ClientWrite, 30*time.Second)
 	setDefault(&c.Budget.HoldTTL, c.MaxRequestDuration()+time.Minute)
 	setDefault(&c.Budget.SweepInterval, 30*time.Second)
+	setDefault(&c.Store, "config")
+	setDefault(&c.Postgres.URLEnv, "DATABASE_URL")
+	setDefault(&c.Postgres.KeyCacheTTL, 30*time.Second)
+	setDefault(&c.Postgres.LedgerQueue, 10_000)
+	setDefault(&c.Postgres.LedgerBatch, 500)
+	setDefault(&c.Postgres.LedgerFlushInterval, time.Second)
+	setDefault(&c.Postgres.ReconcileInterval, 5*time.Minute)
 }
 
 // MaxRequestDuration is the longest a request can spend forwarding: every
@@ -208,6 +244,18 @@ func (c *Config) validate() error {
 	}
 	if c.Budget.SweepInterval < 0 {
 		return fmt.Errorf("budget.sweep_interval must be positive")
+	}
+	if c.Store != "config" && c.Store != "postgres" {
+		return fmt.Errorf("store must be config or postgres")
+	}
+	if c.Postgres.KeyCacheTTL < 0 || c.Postgres.KeyCacheTTL > MaxKeyCacheTTL {
+		return fmt.Errorf("postgres.key_cache_ttl must be between 0 and %s, so revocations take effect within it", MaxKeyCacheTTL)
+	}
+	if c.Postgres.LedgerBatch < 0 || c.Postgres.LedgerQueue < c.Postgres.LedgerBatch || c.Postgres.LedgerFlushInterval < 0 {
+		return fmt.Errorf("postgres: ledger_batch, ledger_queue and ledger_flush_interval must be positive, with ledger_queue >= ledger_batch")
+	}
+	if c.Postgres.ReconcileInterval < 0 {
+		return fmt.Errorf("postgres.reconcile_interval must be positive")
 	}
 	seen := map[string]bool{}
 	for _, t := range c.Teams {

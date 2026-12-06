@@ -12,33 +12,46 @@ func (g *Gateway) SweepHolds(ctx context.Context) {
 	if g.budgets == nil {
 		return
 	}
-	tick := time.NewTicker(g.cfg.Budget.SweepInterval)
+	runEvery(ctx, g.cfg.Budget.SweepInterval, g.sweepHolds)
+}
+
+// runEvery calls fn every interval until ctx is cancelled.
+func runEvery(ctx context.Context, interval time.Duration, fn func(context.Context)) {
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			g.sweepHolds(ctx)
+			fn(ctx)
 		}
 	}
 }
 
-// sweepHolds runs one sweep for every configured team.
+// sweepHolds runs one sweep for every team.
 func (g *Gateway) sweepHolds(ctx context.Context) {
-	for _, team := range g.cfg.Teams {
-		swept, err := g.budgets.Sweep(ctx, team.ID)
+	teams, err := g.teamIDs(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			g.m.StoreErrors.WithLabelValues("list_teams").Inc()
+			g.log.Warn("budget hold sweep: listing teams failed", "err", err)
+		}
+		return
+	}
+	for _, team := range teams {
+		swept, err := g.budgets.Sweep(ctx, team)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			g.m.RedisErrors.WithLabelValues("budget").Inc()
-			g.log.Warn("budget hold sweep failed", "team", team.ID, "err", err)
+			g.log.Warn("budget hold sweep failed", "team", team, "err", err)
 			continue
 		}
 		if swept.Holds > 0 {
-			g.m.HoldsSwept.WithLabelValues(team.ID).Add(float64(swept.Holds))
-			g.log.Warn("released expired budget holds", "team", team.ID, "holds", swept.Holds, "micros", swept.Micros)
+			g.m.HoldsSwept.WithLabelValues(team).Add(float64(swept.Holds))
+			g.log.Warn("released expired budget holds", "team", team, "holds", swept.Holds, "micros", swept.Micros)
 		}
 	}
 }

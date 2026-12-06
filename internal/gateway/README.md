@@ -6,12 +6,14 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 | File | Holds |
 |---|---|
-| `gateway.go` | `New` (builds every allowed target and its breaker), `Handler`, `serveReady`, `serveModels`, `resolve`, `newBreaker` |
+| `gateway.go` | `New` (builds every allowed target and its breaker, and the authenticator: config map or cached store lookup), `Handler` (mounts `/admin/` when a store and admin token are set), `serveReady`, `authenticate`, `teamIDs`, `serveModels`, `resolve`, `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
 | `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers, `deadlineWriter` |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
-| `holds.go` | `SweepHolds`, the periodic release of expired budget holds |
+| `holds.go` | `SweepHolds`, the periodic release of expired budget holds; `runEvery` |
+| `ledger.go` | `recordUsage` (the request's ledger row, from `observe`), `WriteLedger`, `MaintainPartitions` |
+| `reconcile.go` | `ReconcileBudgets`, `reconcileBudgets`: raise Redis budget spend to the ledger sum; the first complete pass makes `serveReady` report ready |
 
 ## Admission invariants
 
@@ -40,6 +42,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - Metric labels come from config or fixed sets: team, route or target name, status, outcome, direction. `rl.model` is set only after `resolve` succeeds.
 - **`resolve` accepts only routes and `config.Targets`** (every route's targets plus each provider's `models`). Any other `provider/model` is 404 `model_not_found`, so a caller cannot mint new target or model labels or breakers. `New` builds every target and its breaker up front; `/v1/models` lists the same set, narrowed to what the caller's key allows (`Principal.Allows`), and returns 401 without a valid key.
 - The access log records IDs, tokens and cost. Never prompt or completion text, never the bearer key.
+- **With a store, `observe` queues one ledger row per authenticated request** through `recordUsage` â†’ `usage.Writer.Record`, after `settle`, on every exit path (including 4xx and 5xx). It never blocks: a full queue drops and counts the row. See the [usage README](../usage/README.md).
 
 ## Tests
 
@@ -70,6 +73,28 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestClientDisconnectCancelsUpstreamAndSettlesPartialOutput`: the client hangs up after the first chunk; the upstream sees its request cancelled and the hold settles at the estimated prompt plus the streamed output.
 - `TestStreamOutlastingClientWriteTimeoutCompletes`: a stream longer than `timeouts.client_write` completes while the client reads.
 - `TestClientThatStopsReadingIsCutOffAndSettles`: a connected client that stops reading is cut off after `timeouts.client_write`; the upstream is cancelled and the hold settles.
+
+`store_test.go` (`newStoreHarness`: `store: postgres`, YAML teams seeded into a fresh Postgres from `storetest`; skipped without Docker):
+
+- `TestKeysAndLimitsComeFromStore`: seeded and store-created keys authenticate; RPM and budget come from the store's team row.
+- `TestStoreDownIsServiceUnavailable`: an unreachable store is 503 `service_unavailable`, never 401; counted in `gateway_store_errors_total{op="auth"}`; `/readyz` 503 `postgres unreachable`.
+- `TestSweeperCoversStoreTeams`: holds of teams that exist only in Postgres are swept.
+- `TestPartitionJobCountsStoreErrors`: a failed partition run is counted in `gateway_store_errors_total{op="partitions"}`; without a store the job returns at once.
+
+`admin_test.go` (store harness, which sets an admin token):
+
+- `TestAdminAPIOnlyWithStoreAndToken`: `/admin` is 404 with `store: config`.
+- `TestAdminChangesApplyWithoutRestart`: a team and key made through `/admin` serve traffic; a PATCH to RPM or budget applies to the next request; a revoked key is 401 on the next request.
+
+`ledger_test.go` (store harness):
+
+- `TestLedgerRecordsEveryOutcome`: one row per authenticated request with its status, attempts, serving target, tokens, cost and TTFT, for success, stream, failover, all-failed, 429, 402 and 404; none for a 401.
+- `TestFullLedgerQueueNeverDelaysResponses`: with the queue full and no writer, responses are unaffected and overflow is counted.
+
+`reconcile_test.go` (store harness):
+
+- `TestNotReadyUntilFirstReconcilePass`: `/readyz` is 503 before any pass and after a failed one (Redis down); the pass is retried, and the replica turns ready only once the ledger's spend is back in Redis.
+- `TestReconcileRestoresSpendAndNeverLowersIt`: after Redis loses the month, a pass restores the ledger total (`gateway_budget_spend_restored_total`, negative drift) and the budget rejects again; once the ledger catches up the next pass raises to it; spend above the ledger is never lowered.
 
 `redis_test.go` (miniredis closed mid-test):
 

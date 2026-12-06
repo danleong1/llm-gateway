@@ -33,9 +33,8 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request) {
 	defer g.m.Inflight.Dec()
 	defer func() { g.observe(ctx, span, rl, rec.status) }()
 
-	principal, err := g.auth.Authenticate(r)
-	if err != nil {
-		openai.WriteError(w, http.StatusUnauthorized, "authentication_error", err.Error())
+	principal, ok := g.authenticate(w, r)
+	if !ok {
 		return
 	}
 	rl.team, rl.key = principal.Team.ID, principal.Key.ID

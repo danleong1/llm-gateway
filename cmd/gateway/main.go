@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/danleong1/llm-gateway/internal/config"
 	"github.com/danleong1/llm-gateway/internal/gateway"
+	"github.com/danleong1/llm-gateway/internal/store"
 	"github.com/danleong1/llm-gateway/internal/telemetry"
 	"github.com/redis/go-redis/v9"
 )
@@ -44,12 +46,20 @@ func run(configPath string, log *slog.Logger) error {
 		}
 	}()
 
-	opts := gateway.Options{Logger: log}
+	opts := gateway.Options{Logger: log, AdminToken: os.Getenv("GATEWAY_ADMIN_TOKEN")}
 	if cfg.Redis.Addr != "" {
 		opts.Redis = redis.NewClient(&redis.Options{Addr: cfg.Redis.Addr})
 		defer func() { _ = opts.Redis.Close() }()
 	} else {
 		log.Warn("redis.addr not set: rate limits and budgets are disabled")
+	}
+	if cfg.Store == "postgres" {
+		st, err := openStore(cfg)
+		if err != nil {
+			return err
+		}
+		defer st.Close() // after the ledger's final flush below
+		opts.Store = st
 	}
 	gw, err := gateway.New(cfg, opts)
 	if err != nil {
@@ -68,16 +78,13 @@ func run(configPath string, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	sweepCtx, stopSweeping := context.WithCancel(ctx)
-	sweeperDone := make(chan struct{})
-	go func() {
-		defer close(sweeperDone)
-		gw.SweepHolds(sweepCtx)
-	}()
-	defer func() {
-		stopSweeping()
-		<-sweeperDone // before the Redis client closes
-	}()
+	// Deferred stops run in reverse: the periodic jobs stop first, then the
+	// ledger writer flushes, then Postgres and Redis close. Every stop runs
+	// after the server has drained, so no request records into a stopped writer.
+	defer background(gw.WriteLedger)()
+	defer background(gw.SweepHolds)()
+	defer background(gw.ReconcileBudgets)()
+	defer background(gw.MaintainPartitions)()
 
 	errc := make(chan error, 1)
 	go func() {
@@ -97,4 +104,46 @@ func run(configPath string, log *slog.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// openStore connects to Postgres, applies migrations, creates this and next
+// month's usage partitions, and seeds the config file's teams and keys.
+func openStore(cfg *config.Config) (*store.Store, error) {
+	url := cfg.Postgres.URL()
+	if url == "" {
+		return nil, fmt.Errorf("store is postgres but $%s is empty", cfg.Postgres.URLEnv)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, err := store.Open(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	for _, step := range []func(context.Context) error{
+		st.Migrate,
+		func(ctx context.Context) error { return st.EnsurePartitions(ctx, time.Now()) },
+		func(ctx context.Context) error { return st.Seed(ctx, cfg.Teams) },
+	} {
+		if err := step(ctx); err != nil {
+			st.Close()
+			return nil, err
+		}
+	}
+	return st, nil
+}
+
+// background runs fn until the returned stop is called; stop cancels fn's
+// context and waits for it to return. fn does not stop on SIGTERM by itself,
+// so the server can drain first.
+func background(fn func(context.Context)) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn(ctx)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }

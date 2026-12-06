@@ -24,6 +24,19 @@ redis:
   addr: localhost:6380 # the compose stack maps Redis to 6380 to avoid clashing with other local Redis
   failure_mode: fail_open # or fail_closed
 
+# Where teams and keys live. config (default): the teams below, no usage ledger,
+# no /admin. postgres: Postgres at $DATABASE_URL with the teams below as a
+# first-boot seed (only IDs not yet there are inserted), a usage ledger, and
+# /admin when $GATEWAY_ADMIN_TOKEN is set.
+store: config
+# postgres:
+#   url_env: DATABASE_URL
+#   key_cache_ttl: 30s # how long a replica trusts a looked-up key; at most 60s
+#   ledger_queue: 10000 # rows waiting to be written; more are dropped
+#   ledger_batch: 500
+#   ledger_flush_interval: 1s
+#   reconcile_interval: 5m # how often Redis budget spend is raised to the ledger sum
+
 # Budget holds a replica never settled (it crashed) are released by a sweeper.
 budget:
   sweep_interval: 30s

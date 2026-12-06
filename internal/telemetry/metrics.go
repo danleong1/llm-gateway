@@ -31,9 +31,17 @@ type Metrics struct {
 	BudgetRejected  *prometheus.CounterVec   // team
 	BudgetUsed      *prometheus.GaugeVec     // team
 	HoldsSwept      *prometheus.CounterVec   // team
+	BudgetDrift     *prometheus.GaugeVec     // team
+	BudgetRestored  *prometheus.CounterVec   // team
 	CircuitState    *prometheus.GaugeVec     // target
 	RedisErrors     *prometheus.CounterVec   // op
+	StoreErrors     *prometheus.CounterVec   // op
 	Inflight        prometheus.Gauge
+
+	LedgerQueueDepth  prometheus.Gauge
+	LedgerRowsWritten prometheus.Counter
+	LedgerRowsDropped *prometheus.CounterVec // reason
+	LedgerFlushErrors prometheus.Counter
 }
 
 func NewMetrics() *Metrics {
@@ -55,9 +63,17 @@ func NewMetrics() *Metrics {
 		BudgetRejected:  f.counter("gateway_budget_rejections_total", "Requests rejected by the monthly budget.", "team"),
 		BudgetUsed:      f.gauge("gateway_budget_used_ratio", "Share of the monthly budget spent or reserved, as of the last request.", "team"),
 		HoldsSwept:      f.counter("gateway_budget_holds_swept_total", "Expired budget holds released because their request never settled.", "team"),
+		BudgetDrift:     f.gauge("gateway_budget_ledger_drift_usd", "This month's spend in Redis minus the usage ledger's sum, at the last reconciliation. Positive: rows not yet written; negative: Redis lost spend.", "team"),
+		BudgetRestored:  f.counter("gateway_budget_spend_restored_total", "Reconciliations that raised Redis spend to the usage ledger's sum.", "team"),
 		CircuitState:    f.gauge("gateway_circuit_state", "Circuit breaker state: 0 closed, 1 open, 2 half-open.", "target"),
 		RedisErrors:     f.counter("gateway_redis_errors_total", "Redis failures, handled by the configured failure mode.", "op"),
+		StoreErrors:     f.counter("gateway_store_errors_total", "Postgres failures outside the admin API and the ledger writer.", "op"),
 		Inflight:        f.plainGauge("gateway_inflight_requests", "Requests currently being served."),
+
+		LedgerQueueDepth:  f.plainGauge("gateway_ledger_queue_depth", "Usage rows queued for the ledger, not yet written."),
+		LedgerRowsWritten: f.plainCounter("gateway_ledger_rows_written_total", "Usage rows written to the Postgres ledger."),
+		LedgerRowsDropped: f.counter("gateway_ledger_rows_dropped_total", "Usage rows never written: the queue was full, or their batch insert failed.", "reason"),
+		LedgerFlushErrors: f.plainCounter("gateway_ledger_flush_errors_total", "Failed ledger batch inserts."),
 	}
 }
 
@@ -96,6 +112,12 @@ func (f factory) gauge(name, help string, labels ...string) *prometheus.GaugeVec
 	g := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: name, Help: help}, labels)
 	f.reg.MustRegister(g)
 	return g
+}
+
+func (f factory) plainCounter(name, help string) prometheus.Counter {
+	c := prometheus.NewCounter(prometheus.CounterOpts{Name: name, Help: help})
+	f.reg.MustRegister(c)
+	return c
 }
 
 func (f factory) plainGauge(name, help string) prometheus.Gauge {

@@ -6,14 +6,17 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/danleong1/llm-gateway/internal/admin"
 	"github.com/danleong1/llm-gateway/internal/auth"
 	"github.com/danleong1/llm-gateway/internal/budget"
 	"github.com/danleong1/llm-gateway/internal/config"
@@ -23,7 +26,9 @@ import (
 	"github.com/danleong1/llm-gateway/internal/providers/openaicompat"
 	"github.com/danleong1/llm-gateway/internal/ratelimit"
 	"github.com/danleong1/llm-gateway/internal/router"
+	"github.com/danleong1/llm-gateway/internal/store"
 	"github.com/danleong1/llm-gateway/internal/telemetry"
+	"github.com/danleong1/llm-gateway/internal/usage"
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
@@ -36,12 +41,18 @@ type Gateway struct {
 	auth    *auth.Authenticator
 	targets map[string]target // every allowed "provider/model", from config.Targets
 	rdb     *redis.Client
+	store   *store.Store       // nil unless store is postgres
+	admin   http.Handler       // nil unless a store and an admin token are set
+	ledger  *usage.Writer      // nil unless store is postgres
 	limiter *ratelimit.Limiter // nil when Redis is not configured
 	budgets *budget.Monthly    // nil when Redis is not configured
-	retries *router.RetryBudget
-	m       *telemetry.Metrics
-	tracer  trace.Tracer
-	log     *slog.Logger
+	// reconciled is set once ReconcileBudgets completes its first pass; with a
+	// store and Redis, the replica is not ready before then.
+	reconciled atomic.Bool
+	retries    *router.RetryBudget
+	m          *telemetry.Metrics
+	tracer     trace.Tracer
+	log        *slog.Logger
 }
 
 // Options carries the gateway's external dependencies.
@@ -49,12 +60,22 @@ type Options struct {
 	Redis   *redis.Client      // optional; without it there are no rate limits or budgets
 	Metrics *telemetry.Metrics // optional; a fresh registry is created if nil
 	Logger  *slog.Logger
+	// Store is optional; with it, keys and teams come from Postgres instead of
+	// cfg.Teams. It must be migrated and seeded already.
+	Store *store.Store
+	// AdminToken enables the admin API under /admin, which needs Store.
+	AdminToken string
 }
 
 func New(cfg *config.Config, opts Options) (*Gateway, error) {
-	authn, err := auth.New(cfg.Teams)
-	if err != nil {
-		return nil, err
+	var authn *auth.Authenticator
+	if opts.Store != nil {
+		authn = auth.NewCached(opts.Store, cfg.Postgres.KeyCacheTTL)
+	} else {
+		var err error
+		if authn, err = auth.New(cfg.Teams); err != nil {
+			return nil, err
+		}
 	}
 	client := newHTTPClient(cfg.Timeouts.Connect)
 	ps := make(map[string]providers.Provider, len(cfg.Providers))
@@ -76,10 +97,24 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		auth:    authn,
 		targets: map[string]target{},
 		rdb:     opts.Redis,
+		store:   opts.Store,
 		retries: router.NewRetryBudget(cfg.Retry.BudgetRatio, cfg.Retry.BudgetBurst),
 		m:       opts.Metrics,
 		tracer:  otel.Tracer("llm-gateway"),
 		log:     opts.Logger,
+	}
+	if opts.Store != nil {
+		g.ledger = usage.NewWriter(opts.Store, usage.Options{
+			Queue:         cfg.Postgres.LedgerQueue,
+			Batch:         cfg.Postgres.LedgerBatch,
+			FlushInterval: cfg.Postgres.LedgerFlushInterval,
+		}, g.m, opts.Logger)
+	}
+	switch {
+	case opts.AdminToken != "" && opts.Store != nil:
+		g.admin = admin.New(opts.Store, authn, opts.AdminToken, opts.Logger)
+	case opts.AdminToken != "":
+		opts.Logger.Warn("admin token set but store is not postgres: the admin API is disabled")
 	}
 	if opts.Redis != nil {
 		g.limiter = ratelimit.New(opts.Redis)
@@ -118,21 +153,72 @@ func (g *Gateway) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("GET /readyz", g.serveReady)
+	if g.admin != nil {
+		mux.Handle("/admin/", g.admin)
+	}
 	return mux
 }
 
 // serveReady reports whether the gateway can serve. With fail_open it can work
-// without Redis, so only fail_closed makes Redis a readiness dependency.
+// without Redis, so only fail_closed makes Redis a readiness dependency. Keys
+// not yet cached need Postgres, so a configured store always is one.
 func (g *Gateway) serveReady(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
 	if g.rdb != nil && g.cfg.Redis.FailureMode == "fail_closed" {
-		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
-		defer cancel()
 		if err := g.rdb.Ping(ctx).Err(); err != nil {
 			http.Error(w, "redis unreachable", http.StatusServiceUnavailable)
 			return
 		}
 	}
+	if g.store != nil {
+		if err := g.store.Ping(ctx); err != nil {
+			http.Error(w, "postgres unreachable", http.StatusServiceUnavailable)
+			return
+		}
+		if g.budgets != nil && !g.reconciled.Load() {
+			http.Error(w, "budget spend not yet reconciled with the ledger", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// authenticate resolves the caller's key. A bad key is 401; a key store that
+// cannot be reached is 503, since the key may well be valid.
+func (g *Gateway) authenticate(w http.ResponseWriter, r *http.Request) (*auth.Principal, bool) {
+	p, err := g.auth.Authenticate(r)
+	switch {
+	case errors.Is(err, auth.ErrUnauthorized):
+		openai.WriteError(w, http.StatusUnauthorized, "authentication_error", err.Error())
+		return nil, false
+	case err != nil:
+		g.m.StoreErrors.WithLabelValues("auth").Inc()
+		g.log.Error("key lookup failed", "err", err)
+		openai.WriteError(w, http.StatusServiceUnavailable, "service_unavailable", "key store unavailable")
+		return nil, false
+	}
+	return p, true
+}
+
+// teamIDs lists every team: from Postgres when it is the store, else config.
+func (g *Gateway) teamIDs(ctx context.Context) ([]string, error) {
+	if g.store == nil {
+		ids := make([]string, len(g.cfg.Teams))
+		for i, t := range g.cfg.Teams {
+			ids[i] = t.ID
+		}
+		return ids, nil
+	}
+	teams, err := g.store.ListTeams(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(teams))
+	for i, t := range teams {
+		ids[i] = t.ID
+	}
+	return ids, nil
 }
 
 // target is one concrete upstream model a request can be sent to.
@@ -176,9 +262,8 @@ func (g *Gateway) resolve(model string) ([]target, error) {
 // serveModels lists the models the caller's key may use: every model resolve
 // accepts (the routes and the allowed concrete targets) that the key allows.
 func (g *Gateway) serveModels(w http.ResponseWriter, r *http.Request) {
-	principal, err := g.auth.Authenticate(r)
-	if err != nil {
-		openai.WriteError(w, http.StatusUnauthorized, "authentication_error", err.Error())
+	principal, ok := g.authenticate(w, r)
+	if !ok {
 		return
 	}
 	type model struct {

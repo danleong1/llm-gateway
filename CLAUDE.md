@@ -7,7 +7,7 @@ LLM gateway in Go 1.26 (`github.com/danleong1/llm-gateway`): an OpenAI-compatibl
 ## Quick Start
 
 - Prereqs: Go 1.26+, Docker, [Ollama](https://ollama.com) on the host (`ollama pull llama3.2`)
-- Full stack: `make up` (gateway, mock provider, Redis, Prometheus, Grafana, Jaeger)
+- Full stack: `make up` (gateway, mock provider, Redis, Postgres, Prometheus, Grafana, Jaeger)
 - Gateway on the host against the stack's Redis: `make run` (uses `config.example.yaml`; stop the compose gateway first, both bind 8080)
 - Smoke test: `curl localhost:8080/v1/chat/completions -H "Authorization: Bearer gw-dev-search" -d '{"model":"local","messages":[{"role":"user","content":"hi"}]}'`
 - Setup, ports and the failover demo: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)
@@ -23,6 +23,7 @@ make vet          # go vet ./...
 make run          # go run ./cmd/gateway -config config.example.yaml
 make up / down    # docker compose stack in deploy/
 go run ./cmd/gwctl genkey       # new virtual key + the hash to put in config
+go run ./cmd/gwctl team list    # admin API client (store: postgres, GATEWAY_ADMIN_TOKEN)
 ./scripts/failover-demo.sh      # failover and breaker recovery against the stack
 ```
 
@@ -33,13 +34,16 @@ macOS: if `go test -race` fails to link with an SDK `.tbd` error, `export SDKROO
 ```
 cmd/gateway                  gateway binary (-config flag)
 cmd/mock-provider            OpenAI-compatible fake LLM with runtime fault injection (:9000)
-cmd/gwctl                    genkey / hash helpers for virtual keys
+cmd/gwctl                    genkey / hash helpers; team, key and usage commands against /admin
 internal/gateway             HTTP front door: auth, admission, forwarding, settlement, observe
 internal/ratelimit           Redis token buckets (take.lua, adjust.lua)
-internal/budget              monthly reserve-then-settle budgets
+internal/budget              monthly reserve-then-settle budgets, reconciled with the ledger
 internal/router              circuit breaker, retry budget, backoff
 internal/providers           Provider interface, error classification, SSE reader
 internal/providers/*         adapters: openaicompat (OpenAI, Ollama, mock), anthropic
+internal/store               Postgres: migrations, teams, keys, partitioned usage ledger
+internal/admin               /admin API for teams, keys and usage
+internal/usage               batched, non-blocking usage-ledger writer
 internal/{auth,config,openai,pricing,telemetry}
 deploy/                      docker compose, gateway.yaml, prometheus, grafana
 scripts/failover-demo.sh     scripted failover demo
@@ -54,6 +58,7 @@ Rules for each area live in these docs, not in this file. Read the one for the a
 - **Forwarding and admission:** [internal/gateway/README.md](internal/gateway/README.md).
 - **Rate limits:** [internal/ratelimit/README.md](internal/ratelimit/README.md).
 - **Budgets:** [internal/budget/README.md](internal/budget/README.md).
+- **Postgres store, admin API, usage ledger:** [internal/store/README.md](internal/store/README.md), [internal/admin/README.md](internal/admin/README.md), [internal/usage/README.md](internal/usage/README.md).
 - **Breakers, retries, backoff:** [internal/router/README.md](internal/router/README.md).
 - **Setup, ports, adding a provider:** [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
@@ -63,7 +68,7 @@ Each of those packages has a nested `CLAUDE.md` that points at its README.
 
 One line each. The docs above hold the details.
 
-1. **Money is `int64` micro-dollars** → Never floats for spend, holds or limits. Convert only at the edges (`Team.BudgetMicros`, the cost metric).
+1. **Money is `int64` micro-dollars** → Never floats for spend, holds or limits. Convert only at the edges (`monthly_budget_usd` → `Team.MonthlyBudgetMicros` in `config.Parse`, the cost metrics).
 2. **Metric labels are bounded by config** → Teams, targets, routes, status codes, fixed enums. Never a key ID, request ID or user.
 3. **Never log prompts, completions or keys** → Keys exist only as `sha256:` hashes (`auth.HashKey`). Logging a key ID is fine.
 4. **Client errors are OpenAI-shaped** → Write them with `openai.WriteError`. After a stream commits, use the in-band SSE error event (`writeStreamError`).
@@ -75,7 +80,7 @@ One line each. The docs above hold the details.
 10. **Streaming failover only before the first chunk is written** → After that the target is committed and errors go in-band. See [gateway README](internal/gateway/README.md).
 11. **Every `Breaker.Allow` that returns true gets exactly one `Breaker.Record`** → Including paths that bail out before the call.
 12. **Redis-down behaviour follows `redis.failure_mode`** → Admission errors go through `redisDown`; settlement errors are logged and counted, never fail the response.
-13. **Tests never call real providers** → `httptest` upstreams and `miniredis`; the gateway harness is `newHarness` in `internal/gateway/gateway_test.go`.
+13. **Tests never call real providers** → `httptest` upstreams, `miniredis`, and a real Postgres from `storetest`; the gateway harnesses are `newHarness` and `newStoreHarness` in `internal/gateway`.
 14. **`go test -race ./...` must pass** → `make test`.
 15. **A fix's test must fail without the fix** → Revert the fix, watch it go red for the bug's reason, restore it.
 16. **Tests pin behaviour** → New behaviour and fixes both get assertions, including edge cases (zero limits, unlimited budgets, empty streams, client disconnects).
@@ -87,6 +92,7 @@ One line each. The docs above hold the details.
 22. **3+ return values besides `error` → return a struct** → Callers read fields by name.
 23. **Errors carry their kind** → Sentinels (`ErrExceeded`, `ErrExceedsCapacity`, `ErrUnauthorized`) are matched with `errors.Is`; upstream failures are `*providers.Error` with `Retryable` set by the adapter; add context with `fmt.Errorf("...: %w", err)` when the caller cannot tell where an error came from.
 24. **Never commit `SPEC.md`, `.env` or real provider keys** → `.env` is gitignored; `SPEC.md` is excluded locally.
+25. **Ledger writes never block the response** → `usage.Writer.Record` drops and counts when its queue is full; nothing on the request path waits for Postgres. See [usage README](internal/usage/README.md).
 
 ## Architecture (How Requests Flow)
 

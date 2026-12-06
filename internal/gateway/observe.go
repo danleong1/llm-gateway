@@ -55,6 +55,8 @@ func (g *Gateway) observe(ctx context.Context, span trace.Span, rl *requestLog, 
 		span.SetStatus(codes.Error, http.StatusText(status))
 	}
 
+	g.recordUsage(rl, status, elapsed)
+
 	g.log.Info("request",
 		"request_id", rl.id,
 		"trace_id", span.SpanContext().TraceID().String(),

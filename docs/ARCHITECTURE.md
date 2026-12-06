@@ -11,13 +11,14 @@ How a chat request moves through the gateway, which package does what, and which
 | `POST /v1/chat/completions` | `serveChat` |
 | `GET /v1/models` | `serveModels` (bearer key required; lists the route names and allowed `provider/model` targets that the key's allowlist permits) |
 | `GET /metrics` | `Metrics.Handler` (OpenMetrics, with exemplars) |
+| `/admin/...` | `internal/admin` (only with `store: postgres` and `GATEWAY_ADMIN_TOKEN`; see [admin README](../internal/admin/README.md)) |
 | `GET /healthz` | always 200 |
-| `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`) |
+| `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`, and Postgres when it is the store; with a store and Redis, 503 until the first budget reconcile pass completes) |
 
 `serveChat` (`internal/gateway/chat.go`) runs these steps in order. Any step that rejects writes an OpenAI-shaped error with `openai.WriteError` and returns.
 
-1. **Trace and observe.** Extract `traceparent`, start the `chat.completions` span, wrap the writer in `statusRecorder` and `deadlineWriter` (each write bounded by `timeouts.client_write`), and `defer observe(...)`. `observe` records request metrics, span attributes and one access-log line on every exit path.
-2. **Authenticate.** `auth.Authenticator.Authenticate` hashes the bearer key with `auth.HashKey` and looks up the `Principal` (team and key). 401 on failure.
+1. **Trace and observe.** Extract `traceparent`, start the `chat.completions` span, wrap the writer in `statusRecorder` and `deadlineWriter` (each write bounded by `timeouts.client_write`), and `defer observe(...)`. `observe` records request metrics, span attributes and one access-log line on every exit path, and with a store queues the request's usage-ledger row (`recordUsage`), never blocking.
+2. **Authenticate.** `Gateway.authenticate` calls `auth.Authenticator.Authenticate`, which hashes the bearer key with `auth.HashKey` and looks up the `Principal` (team and key): in the config file's teams, or with `store: postgres` in Postgres behind a per-replica cache (`postgres.key_cache_ttl`, at most 60s). 401 for a bad key; 503 `service_unavailable` when the store cannot be reached.
 3. **Parse.** Read at most `maxBodyBytes` and call `openai.ParseRequest`. 400 on failure.
 4. **Allow.** `Principal.Allows` checks the key's model allowlist. 403 on failure.
 5. **Resolve.** `Gateway.resolve` maps a route name to its target chain, or a `provider/model` string to one target if `config.Targets` allows it (a route target or a provider `models` entry). Each `target` carries its `router.Breaker`. 404 on failure.
@@ -32,9 +33,9 @@ How a chat request moves through the gateway, which package does what, and which
 
 | Package | Responsibility |
 |---|---|
-| `cmd/gateway` | Loads config, starts tracing, connects Redis, runs the budget hold sweeper, serves, drains on SIGTERM (30s). Flag: `-config`. |
+| `cmd/gateway` | Loads config, starts tracing, connects Redis. With `store: postgres` it also opens Postgres (`$DATABASE_URL`), migrates, creates usage partitions and inserts the config file's teams and keys that are not there yet (a first-boot seed; existing rows are never overwritten). Runs the hold sweeper, and with a store the ledger writer, budget reconciler and partition job; serves; drains on SIGTERM (30s), then stops the jobs, flushes the ledger and closes Postgres and Redis, in that order. Flag: `-config`; env `GATEWAY_ADMIN_TOKEN` enables `/admin`. |
 | `cmd/mock-provider` | OpenAI-compatible fake with runtime faults at `/admin/faults`. Flag: `-addr` (default `:9000`). |
-| `cmd/gwctl` | `genkey` and `hash <key>`. |
+| `cmd/gwctl` | `genkey` and `hash <key>`; `team create\|list`, `key create\|revoke`, `usage` against the admin API (`-url`/`GATEWAY_URL`, `-token`/`GATEWAY_ADMIN_TOKEN`). |
 | `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |
 | `internal/ratelimit` | Token buckets in Redis via `take.lua` and `adjust.lua`. [README](../internal/ratelimit/README.md) |
 | `internal/budget` | Monthly reserve-then-settle budgets in Redis. [README](../internal/budget/README.md) |
@@ -42,7 +43,10 @@ How a chat request moves through the gateway, which package does what, and which
 | `internal/providers` | `Provider` and `Stream` interfaces, `*providers.Error` classification, `SSEReader`. |
 | `internal/providers/openaicompat` | Pass-through adapter for OpenAI, Ollama and the mock. |
 | `internal/providers/anthropic` | Translates OpenAI chat to the Messages API and back, including streams. |
-| `internal/auth` | Key hashing, lookup, model allowlist. |
+| `internal/auth` | Key hashing, lookup (config map or cached `KeyStore`), model allowlist. |
+| `internal/admin` | Admin API: teams, keys, usage. [README](../internal/admin/README.md) |
+| `internal/store` | Postgres: migrations, teams, keys, usage ledger, partitions. [README](../internal/store/README.md) |
+| `internal/usage` | Batched, non-blocking usage-ledger writer. [README](../internal/usage/README.md) |
 | `internal/config` | YAML loading, defaults, validation (`config.Parse`). |
 | `internal/openai` | Client-facing wire types, `ParseRequest`, token estimates, `WriteError`. |
 | `internal/pricing` | USD-per-1M-token table to micro-dollars. |
@@ -54,7 +58,10 @@ One rule, one function. Extend the owner; do not write a second version.
 
 | Decision | Owner |
 |---|---|
-| Is this bearer key valid, and whose is it? | `auth.Authenticator.Authenticate` |
+| Is this bearer key valid, and whose is it? | `auth.Authenticator.Authenticate` (config map, or `Authenticator.lookup` → `store.PrincipalByHash`) |
+| How long a replica trusts a looked-up key | `auth.Authenticator.lookup`, TTL `postgres.key_cache_ttl` capped by `config.MaxKeyCacheTTL` |
+| 401 or 503 for a failed lookup | `Gateway.authenticate` |
+| Which teams exist (sweeper, reconciler) | `Gateway.teamIDs` |
 | How a key is hashed | `auth.HashKey` |
 | May this key use this model? | `auth.Principal.Allows` |
 | Which targets does a model name map to? | `Gateway.resolve` |
@@ -69,6 +76,8 @@ One rule, one function. Extend the owner; do not write a second version.
 | Does the hold fit the budget? | `budget.Monthly.Reserve` |
 | Release the hold and record spend | `budget.Monthly.Settle`, called only from `settle` |
 | Release holds whose request never settled | `budget.Monthly.Sweep`, called only from `Gateway.SweepHolds` |
+| Create next month's usage partition before it starts | `store.EnsurePartitions`: at startup in `cmd/gateway`, then hourly from `Gateway.MaintainPartitions` |
+| Restore budget spend Redis lost (raise to the ledger sum, never lower) | `budget.Monthly.Reconcile`, called only from `Gateway.reconcileBudgets` |
 | How long a hold lives (default and floor) | `config.Config.MaxRequestDuration` |
 | Tokens and micro-dollars to charge | `result.tokens`, `pricing.Table.Micros` |
 | What happens when Redis is down during admission | `redisDown` |
@@ -83,8 +92,12 @@ One rule, one function. Extend the owner; do not write a second version.
 | Client-facing error body | `openai.WriteError`; in-band after commit: `writeStreamError` |
 | Upstream 4xx pass-through, adapter rejections | `writeUpstreamError` |
 | Metrics, span attributes, access log for a request | `observe` |
+| What a request's ledger row holds | `Gateway.recordUsage` |
+| Queue or drop a ledger row; when to flush a batch | `usage.Writer.Record`, `usage.Writer.Run` |
 | Attempt metrics and span | `startAttempt` |
 | Is the gateway ready? | `serveReady` |
+| Is the admin token right? | `admin.requireToken` |
+| When an admin change reaches admission | `Authenticator.InvalidateTeam` / `Invalidate` on this replica; `postgres.key_cache_ttl` elsewhere |
 
 ## Redis keys
 

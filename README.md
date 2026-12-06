@@ -33,6 +33,8 @@ flowchart LR
     L <--> RD[(Redis)]
     B <--> RD
     S --> RD
+    A <-.->|store: postgres| PG[(Postgres: teams, keys, usage ledger)]
+    S -.-> PG
     P --> O[OpenAI]
     P --> AN[Anthropic]
     P --> OL[Ollama]
@@ -55,7 +57,7 @@ Requirements: Go 1.26+, Docker, and [Ollama](https://ollama.com) on the host.
 
 ```bash
 ollama pull llama3.2
-make up          # gateway, mock provider, Redis, Prometheus, Grafana, Jaeger
+make up          # gateway, mock provider, Redis, Postgres, Prometheus, Grafana, Jaeger
 ```
 
 ```bash
@@ -123,6 +125,26 @@ teams:
         models: [smart]       # optional allowlist
 ```
 
+### Admin API
+
+With `store: postgres`, teams, keys and a usage ledger live in Postgres, and the YAML file is a first-boot seed: teams and keys whose IDs are not in Postgres yet are inserted on startup, and existing rows (with their admin changes) are left alone. Setting `GATEWAY_ADMIN_TOKEN` enables `/admin` for managing them without a restart; `gwctl` is its client:
+
+```bash
+export GATEWAY_ADMIN_TOKEN=gw-dev-admin   # the compose stack's dev-only token
+go run ./cmd/gwctl team create ml -rpm 60 -budget-usd 25
+go run ./cmd/gwctl key create ml -name laptop    # the key is shown once
+go run ./cmd/gwctl usage ml -group-by day
+go run ./cmd/gwctl key revoke key_...
+```
+
+| Route | |
+|---|---|
+| `POST`, `GET /admin/teams`; `PATCH /admin/teams/{id}` | create, list, change limits and budget |
+| `POST /admin/teams/{id}/keys`; `DELETE /admin/keys/{id}` | create a key, revoke it |
+| `GET /admin/teams/{id}/usage?from=&to=&group_by=model\|day` | requests, tokens and cost from the ledger |
+
+A revoked key or changed limit applies on the next request at the replica that handled the call, and within `postgres.key_cache_ttl` (30s by default, at most 60s) on every other replica. Details: [internal/admin](internal/admin/README.md).
+
 ## Design decisions
 
 **Atomic multi-bucket rate limiting.** Checking the team and key buckets separately lets two replicas each pass a check and then both spend the last slot. A single Lua script reads, refills and decrements every bucket in one step, and changes nothing if any bucket is short. It uses Redis server time, so clock skew between replicas doesn't matter. Bucket keys share a `{team}` hash tag so the script also works on Redis Cluster.
@@ -136,6 +158,8 @@ teams:
 **Retries are budgeted.** If 30% of requests fail and each is retried twice, an outage multiplies load on the providers that are still healthy. The retry budget caps sustained retries at about 20% of traffic. Moving to a different target happens immediately; retrying the same target waits a full-jitter backoff.
 
 **Circuit breakers per target.** A target whose failure rate crosses a threshold is skipped for `open_duration`. Requests then fail over immediately instead of each waiting for a timeout. Half-open probes decide when to trust the target again.
+
+**The ledger never slows a request.** Each request queues one usage row on a bounded channel, and a background writer inserts batches with `COPY`. If Postgres stalls the queue fills and rows are dropped and counted rather than delaying responses. Redis stays the admission-time copy of budget spend; a periodic reconcile raises it to the ledger's sum after Redis loses data, and never lowers it, since the ledger trails Redis by the rows still queued.
 
 **Fail-open by default.** If Redis is down, requests are served unmetered and the gap is counted in `gateway_redis_errors_total`. Set `failure_mode: fail_closed` if overspending is worse than downtime.
 
@@ -155,7 +179,7 @@ make test    # go test -race ./...
 make run     # run the gateway on the host against `make up`'s Redis
 ```
 
-Tests never call real providers. Upstreams are `httptest` servers and Redis is `miniredis`, including concurrency tests showing that racing requests can't over-admit rate limits or overcommit budgets.
+Tests never call real providers. Upstreams are `httptest` servers, Redis is `miniredis` and Postgres is a throwaway container (testcontainers-go; those tests skip without Docker), including concurrency tests showing that racing requests can't over-admit rate limits or overcommit budgets.
 
 Contributing: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for setup and workflow, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the request flow and code map.
 
@@ -169,7 +193,7 @@ Contributing: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for setup and workflo
 - [x] Fallback chains, retry budget, circuit breakers, first-token timeout
 - [x] Prometheus, OpenTelemetry, Grafana, SLO alerts
 - [x] Load-test results (k6) and gateway overhead benchmarks
-- [ ] Postgres usage ledger and admin API for teams and keys
+- [x] Postgres usage ledger and admin API for teams and keys
 - [x] Tool calling through the Anthropic adapter
 - [x] Release budget holds orphaned by a crashed replica
 - [ ] Weighted and latency-aware routing, hedged requests

@@ -32,14 +32,17 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 | Service | Host port | Notes |
 |---|---|---|
-| gateway | 8080 | `/v1/chat/completions`, `/v1/models`, `/metrics`, `/healthz`, `/readyz` |
+| gateway | 8080 | `/v1/chat/completions`, `/v1/models`, `/admin/...`, `/metrics`, `/healthz`, `/readyz` |
 | mock | 9000 | fault injection at `/admin/faults` |
 | redis | 6380 | container port 6379 |
+| postgres | 5433 | container port 5432; user, password and database `gateway`; data in the `pgdata` volume |
 | prometheus | 9090 | loads `deploy/prometheus/alerts.yml` |
 | grafana | 3000 | dashboard at `/d/llm-gateway`, anonymous admin |
 | jaeger | 16686 | UI; the gateway exports OTLP to `jaeger:4318` inside the network |
 
 Local dev keys (hashes in both config files): `gw-dev-search`, `gw-dev-support`.
+
+The compose gateway runs with `store: postgres`: teams, keys and the usage ledger are in Postgres, and the teams in `deploy/gateway.yaml` are seeded into it on every start, so the dev and load-test keys keep working. YAML is a first-boot seed in postgres mode: only teams and keys whose IDs are absent are inserted, so admin changes survive restarts, and editing an existing team in the file has no effect (change it with `PATCH /admin/teams/{id}`, or drop the `pgdata` volume to start over). Its admin token is `gw-dev-admin`, set in `deploy/docker-compose.yml`. It is for this local stack only; never reuse it anywhere else.
 
 ### Gateway on the host
 
@@ -51,6 +54,14 @@ make run
 ```
 
 Tracing is off on the host unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; compose does not publish Jaeger's OTLP port.
+
+`config.example.yaml` uses `store: config` (teams from the file, no ledger, no `/admin`). To run the host gateway against the stack's Postgres, set `store: postgres` in a copy of it and:
+
+```bash
+export DATABASE_URL='postgres://gateway:gateway@localhost:5433/gateway?sslmode=disable'
+export GATEWAY_ADMIN_TOKEN=gw-dev-admin
+go run ./cmd/gateway -config my-config.yaml
+```
 
 ### Failover demo
 
@@ -77,6 +88,25 @@ go run ./cmd/gwctl hash <key>    # hash an existing key
 ```
 
 Only the hash goes in config.
+
+### Teams, keys and usage (admin API)
+
+With `store: postgres` and `GATEWAY_ADMIN_TOKEN` set, `/admin` manages teams and keys without a restart and reports usage from the ledger. Routes and errors: [admin README](../internal/admin/README.md). `gwctl` is its client; `-url` defaults to `$GATEWAY_URL` or `http://localhost:8080`, `-token` to `$GATEWAY_ADMIN_TOKEN`:
+
+```bash
+export GATEWAY_ADMIN_TOKEN=gw-dev-admin
+go run ./cmd/gwctl team create ml -name "ML" -rpm 60 -budget-usd 25 -soft-limit-pct 80
+go run ./cmd/gwctl team list
+go run ./cmd/gwctl key create ml -name laptop -models local   # prints the key once
+go run ./cmd/gwctl usage ml -group-by day                     # this month; -from/-to take YYYY-MM-DD
+go run ./cmd/gwctl key revoke key_...                         # 401 within postgres.key_cache_ttl
+```
+
+Inspect the database directly with `docker compose -f deploy/docker-compose.yml exec postgres psql -U gateway`.
+
+### Tests that need Postgres
+
+`internal/store`, `internal/admin`, `internal/usage`, `internal/gateway` and `cmd/gwctl` start one `postgres:19-alpine` container per test binary with testcontainers-go (`internal/store/storetest`) and give each test a fresh database. They skip when Docker is not running.
 
 ## Adding a provider adapter
 

@@ -94,12 +94,12 @@ func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, a *admission
 
 func (g *Gateway) holdBudget(ctx context.Context, w http.ResponseWriter, a *admission) bool {
 	team := a.principal.Team
-	hold, st, err := g.budgets.Reserve(ctx, team.ID, a.requestID, team.BudgetMicros(), g.estCostMicros(a))
+	hold, st, err := g.budgets.Reserve(ctx, team.ID, a.requestID, team.MonthlyBudgetMicros, g.estCostMicros(a))
 	switch {
 	case errors.Is(err, budget.ErrExceeded):
 		g.m.BudgetRejected.WithLabelValues(team.ID).Inc()
 		openai.WriteError(w, http.StatusPaymentRequired, "budget_exceeded",
-			fmt.Sprintf("team %q has reached its monthly budget of $%.2f", team.ID, team.MonthlyBudgetUSD))
+			fmt.Sprintf("team %q has reached its monthly budget of $%.2f", team.ID, float64(team.MonthlyBudgetMicros)/1e6))
 		return false
 	case err != nil:
 		g.m.RedisErrors.WithLabelValues("budget").Inc()
