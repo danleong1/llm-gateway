@@ -31,3 +31,18 @@ timeouts:
   connect: 2s
   first_token: 30s # generous: Ollama may need to load the model on first use
   total: 120s
+
+# Teams and their virtual API keys. Only SHA-256 hashes are stored; create keys
+# with `go run ./cmd/gwctl genkey`. The two keys below are local-dev only:
+#   search:  gw-dev-search
+#   support: gw-dev-support
+teams:
+  - id: search
+    keys:
+      - id: search-dev
+        hash: sha256:829df1c39793d96d04efadadb3f402bc1760ef3da04b55f80563b9f4eef26249
+  - id: support
+    keys:
+      - id: support-dev
+        hash: sha256:3be07b23ca32d803c7ed0b049677a27b72208d042d0e6fa938b57ed894542140
+        models: [local, demo]

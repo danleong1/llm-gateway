@@ -11,6 +11,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/danleong1/llm-gateway/internal/auth"
 	"github.com/danleong1/llm-gateway/internal/config"
 	"github.com/danleong1/llm-gateway/internal/providers"
 	"github.com/danleong1/llm-gateway/internal/providers/anthropic"
@@ -21,11 +22,16 @@ const maxBodyBytes = 10 << 20
 
 type Gateway struct {
 	cfg       *config.Config
+	auth      *auth.Authenticator
 	providers map[string]providers.Provider
 	log       *slog.Logger
 }
 
 func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
+	authn, err := auth.New(cfg.Teams)
+	if err != nil {
+		return nil, err
+	}
 	client := newHTTPClient(cfg.Timeouts.Connect)
 	ps := make(map[string]providers.Provider, len(cfg.Providers))
 	for name, pc := range cfg.Providers {
@@ -38,7 +44,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
 			return nil, fmt.Errorf("provider %q: unsupported type %q", name, pc.Type)
 		}
 	}
-	return &Gateway{cfg: cfg, providers: ps, log: log}, nil
+	return &Gateway{cfg: cfg, auth: authn, providers: ps, log: log}, nil
 }
 
 // newHTTPClient returns one shared, pooled client for all upstream calls. There is

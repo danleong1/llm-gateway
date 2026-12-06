@@ -17,6 +17,20 @@ type Config struct {
 	Routes    map[string]Route          `yaml:"routes"`
 	Defaults  Defaults                  `yaml:"defaults"`
 	Timeouts  Timeouts                  `yaml:"timeouts"`
+	Teams     []Team                    `yaml:"teams"`
+}
+
+// Team owns API keys and, later, shares limits and a budget across them.
+type Team struct {
+	ID   string `yaml:"id"`
+	Keys []Key  `yaml:"keys"`
+}
+
+// Key is a virtual API key. Only its SHA-256 hash is stored.
+type Key struct {
+	ID     string   `yaml:"id"`
+	Hash   string   `yaml:"hash"`
+	Models []string `yaml:"models"` // allowlist of model names; empty = all
 }
 
 type ProviderConfig struct {
@@ -98,6 +112,16 @@ func (c *Config) validate() error {
 		if p.BaseURL == "" {
 			return fmt.Errorf("provider %q: base_url is required", name)
 		}
+	}
+	seen := map[string]bool{}
+	for _, t := range c.Teams {
+		if t.ID == "" {
+			return fmt.Errorf("team with empty id")
+		}
+		if seen[t.ID] {
+			return fmt.Errorf("duplicate team %q", t.ID)
+		}
+		seen[t.ID] = true
 	}
 	for name, r := range c.Routes {
 		if len(r.Targets) == 0 {

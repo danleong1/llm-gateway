@@ -11,6 +11,11 @@ import (
 )
 
 func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request) {
+	principal, err := g.auth.Authenticate(r)
+	if err != nil {
+		openai.WriteError(w, http.StatusUnauthorized, "authentication_error", err.Error())
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil || len(body) > maxBodyBytes {
 		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", "could not read request body")
@@ -19,6 +24,10 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request) {
 	req, err := openai.ParseRequest(body)
 	if err != nil {
 		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	if !principal.Allows(req.Model) {
+		openai.WriteError(w, http.StatusForbidden, "permission_denied", "this key may not use model "+quote(req.Model))
 		return
 	}
 	targets, err := g.resolve(req.Model)
