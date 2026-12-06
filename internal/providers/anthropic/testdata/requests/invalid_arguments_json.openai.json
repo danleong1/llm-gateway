@@ -1,0 +1,17 @@
+{
+  "model": "smart",
+  "tools": [
+    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+  ],
+  "messages": [
+    {"role": "user", "content": "Weather in Paris?"},
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {"id": "toolu_01", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Par"}}
+      ]
+    },
+    {"role": "tool", "tool_call_id": "toolu_01", "content": "18C"}
+  ]
+}

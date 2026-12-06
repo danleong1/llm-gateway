@@ -1,0 +1,19 @@
+{
+  "model": "smart",
+  "tools": [
+    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
+  ],
+  "messages": [
+    {"role": "user", "content": "Weather in Paris?"},
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {"id": "toolu_01", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}
+      ]
+    },
+    {"role": "tool", "tool_call_id": "toolu_01", "content": "18C"},
+    {"role": "user", "content": "Answer in Fahrenheit."},
+    {"role": "user", "content": "And keep it short."}
+  ]
+}

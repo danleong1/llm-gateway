@@ -1,0 +1,8 @@
+{"id":"msg_01","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+{"id":"msg_01","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{"content":"Let me check"},"finish_reason":null}]}
+{"id":"msg_01","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{"content":" the weather."},"finish_reason":null}]}
+{"id":"msg_01","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"toolu_01","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}
+{"id":"msg_01","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\": "}}]},"finish_reason":null}]}
+{"id":"msg_01","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"finish_reason":null}]}
+{"id":"msg_01","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+{"id":"msg_01","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[],"usage":{"prompt_tokens":472,"completion_tokens":89,"total_tokens":561}}

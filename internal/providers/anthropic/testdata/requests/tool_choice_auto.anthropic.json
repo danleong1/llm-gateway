@@ -1,0 +1,26 @@
+{
+  "model": "claude-test",
+  "max_tokens": 1024,
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Time?"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "get_time",
+      "input_schema": {
+        "type": "object"
+      }
+    }
+  ],
+  "tool_choice": {
+    "type": "auto"
+  }
+}

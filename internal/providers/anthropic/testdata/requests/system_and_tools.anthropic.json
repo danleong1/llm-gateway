@@ -1,0 +1,37 @@
+{
+  "model": "claude-test",
+  "max_tokens": 1024,
+  "system": "You are terse.\n\nUse tools when unsure.",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "What time is it?"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "get_time",
+      "description": "Current UTC time",
+      "input_schema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "lookup",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "temperature": 0
+}

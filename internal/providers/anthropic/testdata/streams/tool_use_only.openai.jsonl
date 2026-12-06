@@ -1,0 +1,5 @@
+{"id":"msg_03","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+{"id":"msg_03","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"toolu_01","type":"function","function":{"name":"get_time","arguments":""}}]},"finish_reason":null}]}
+{"id":"msg_03","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]},"finish_reason":null}]}
+{"id":"msg_03","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+{"id":"msg_03","object":"chat.completion.chunk","created":1700000000,"model":"claude-test","choices":[],"usage":{"prompt_tokens":300,"completion_tokens":18,"total_tokens":318}}

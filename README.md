@@ -162,7 +162,7 @@ Contributing: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for setup and workflo
 - [x] Prometheus, OpenTelemetry, Grafana, SLO alerts
 - [ ] Load-test results (k6) and gateway overhead benchmarks
 - [ ] Postgres usage ledger and admin API for teams and keys
-- [ ] Tool calling through the Anthropic adapter
+- [x] Tool calling through the Anthropic adapter
 - [ ] Release budget holds orphaned by a crashed replica
 - [ ] Weighted and latency-aware routing, hedged requests
 - [ ] Multiple gateway replicas behind a load balancer in compose

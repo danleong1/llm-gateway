@@ -46,9 +46,9 @@ func TestTranslateRequest(t *testing.T) {
 		t.Errorf("system = %q", got.System)
 	}
 	want := []message{
-		{"user", "Hi\n\nthere"},
-		{"assistant", "Hello!"},
-		{"user", "Bye"},
+		{"user", []contentBlock{{Type: "text", Text: "Hi\n\nthere"}}},
+		{"assistant", []contentBlock{{Type: "text", Text: "Hello!"}}},
+		{"user", []contentBlock{{Type: "text", Text: "Bye"}}},
 	}
 	if !reflect.DeepEqual(got.Messages, want) {
 		t.Errorf("messages = %+v", got.Messages)
@@ -61,8 +61,8 @@ func TestTranslateRequest(t *testing.T) {
 	}
 }
 
-func TestTranslateRequestRejectsToolRole(t *testing.T) {
-	r := parse(t, `{"model":"m","messages":[{"role":"user","content":"x"},{"role":"tool","content":"y"}]}`)
+func TestTranslateRequestRejectsUnknownRole(t *testing.T) {
+	r := parse(t, `{"model":"m","messages":[{"role":"user","content":"x"},{"role":"function","name":"f","content":"y"}]}`)
 	_, err := translateRequest(r, "m", 100, false)
 	var pe *providers.Error
 	if !errors.As(err, &pe) || pe.Status != 400 || pe.Retryable {
@@ -89,7 +89,7 @@ func TestChat(t *testing.T) {
 	if err := json.Unmarshal(resp.Body, &cc); err != nil {
 		t.Fatal(err)
 	}
-	if cc.Choices[0].Message.Content != "Hi!" || cc.Choices[0].FinishReason != "length" {
+	if c := cc.Choices[0].Message.Content; c == nil || *c != "Hi!" || cc.Choices[0].FinishReason != "length" {
 		t.Errorf("choice = %+v", cc.Choices[0])
 	}
 	if resp.Usage.PromptTokens != 10 || resp.Usage.CompletionTokens != 3 || resp.Usage.TotalTokens != 13 {
@@ -194,5 +194,61 @@ func TestStreamErrorEvent(t *testing.T) {
 	_, err = st.Next()
 	if !providers.IsRetryable(err) {
 		t.Fatalf("overloaded_error should be retryable, got %v", err)
+	}
+}
+
+func TestTranslateRequestDropsEmptyTurns(t *testing.T) {
+	r := parse(t, `{"model":"m","messages":[{"role":"user","content":"a"},{"role":"assistant","content":""},{"role":"user","content":"b"}]}`)
+	got, err := translateRequest(r, "m", 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []message{{"user", []contentBlock{{Type: "text", Text: "a\n\nb"}}}}
+	if !reflect.DeepEqual(got.Messages, want) {
+		t.Errorf("messages = %+v", got.Messages)
+	}
+}
+
+func TestChatRejectsInvalidToolArgumentsBeforeCallingUpstream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("upstream must not be called")
+	}))
+	defer srv.Close()
+
+	p := New("anthropic", srv.URL, "k", srv.Client(), 256)
+	body := parse(t, `{"model":"m","tools":[{"type":"function","function":{"name":"f"}}],"messages":[
+		{"role":"user","content":"x"},
+		{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"not json"}}]}]}`)
+	_, err := p.Chat(context.Background(), &providers.Request{Model: "m", Body: body})
+	var pe *providers.Error
+	if !errors.As(err, &pe) || pe.Status != http.StatusBadRequest || pe.Retryable || pe.Provider != "anthropic" {
+		t.Fatalf("want non-retryable 400 from anthropic, got %v", err)
+	}
+}
+
+// Chunk.Text feeds the gateway's output estimate when a stream breaks before
+// usage arrives, so it counts tool-call arguments as well as content.
+func TestStreamTextCountsToolArguments(t *testing.T) {
+	var text strings.Builder
+	for _, c := range replayStream(t, "testdata/streams/text_then_tool_use.anthropic.sse") {
+		text.WriteString(c.Text)
+	}
+	if want := `Let me check the weather.{"city": "Paris"}`; text.String() != want {
+		t.Errorf("text = %q, want %q", text.String(), want)
+	}
+}
+
+func TestStreamRejectsInputDeltaForNonToolBlock(t *testing.T) {
+	body := io.NopCloser(strings.NewReader(`event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+`))
+	st := &stream{name: "anthropic", body: body, sse: providers.NewSSEReader(body)}
+	_, err := st.Next()
+	if !providers.IsRetryable(err) || !strings.Contains(err.Error(), "not a tool_use block") {
+		t.Fatalf("want retryable protocol error, got %v", err)
 	}
 }

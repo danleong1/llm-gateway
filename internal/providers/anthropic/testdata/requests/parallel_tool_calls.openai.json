@@ -1,0 +1,19 @@
+{
+  "model": "smart",
+  "tools": [
+    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
+  ],
+  "messages": [
+    {"role": "user", "content": "Weather in Paris and Tokyo?"},
+    {
+      "role": "assistant",
+      "content": "Checking both cities.",
+      "tool_calls": [
+        {"id": "toolu_01", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}},
+        {"id": "toolu_02", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}}
+      ]
+    },
+    {"role": "tool", "tool_call_id": "toolu_01", "content": "18C"},
+    {"role": "tool", "tool_call_id": "toolu_02", "content": [{"type": "text", "text": "24C"}]}
+  ]
+}

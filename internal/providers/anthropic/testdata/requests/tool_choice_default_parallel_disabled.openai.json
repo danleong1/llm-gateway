@@ -1,0 +1,6 @@
+{
+  "model": "smart",
+  "parallel_tool_calls": false,
+  "tools": [{"type": "function", "function": {"name": "get_time"}}],
+  "messages": [{"role": "user", "content": "Time?"}]
+}

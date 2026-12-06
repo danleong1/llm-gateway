@@ -1,0 +1,5 @@
+{
+  "status": 400,
+  "retryable": false,
+  "message": "tool_choice \"any\" is not supported"
+}

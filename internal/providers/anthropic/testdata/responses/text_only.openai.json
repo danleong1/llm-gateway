@@ -1,0 +1,21 @@
+{
+  "id": "msg_04",
+  "object": "chat.completion",
+  "created": 1700000000,
+  "model": "claude-test",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "It is 18C."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 500,
+    "completion_tokens": 6,
+    "total_tokens": 506
+  }
+}

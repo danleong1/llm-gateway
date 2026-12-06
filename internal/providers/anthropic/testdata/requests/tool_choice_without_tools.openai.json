@@ -1,0 +1,7 @@
+{
+  "model": "smart",
+  "tool_choice": "required",
+  "messages": [
+    {"role": "user", "content": "Hi"}
+  ]
+}
