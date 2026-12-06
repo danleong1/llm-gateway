@@ -46,7 +46,7 @@ func TestStreamRewritesModelAndRequestsUsage(t *testing.T) {
 	var usage *openai.Usage
 	for {
 		c, err := st.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

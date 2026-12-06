@@ -43,7 +43,7 @@ func New(teams []config.Team) (*Authenticator, error) {
 		for ki := range team.Keys {
 			key := &team.Keys[ki]
 			if !strings.HasPrefix(key.Hash, "sha256:") {
-				return nil, fmt.Errorf("team %q key %q: hash must start with sha256:", team.ID, key.ID)
+				return nil, fmt.Errorf("team %q key %q: hash must start with %q", team.ID, key.ID, "sha256:")
 			}
 			if _, dup := a.byHash[key.Hash]; dup {
 				return nil, fmt.Errorf("team %q key %q: duplicate key hash", team.ID, key.ID)

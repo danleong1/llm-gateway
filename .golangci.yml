@@ -1,0 +1,30 @@
+version: "2"
+
+linters:
+  # errcheck, govet, ineffassign, staticcheck, unused.
+  default: standard
+  enable:
+    - errorlint # sentinels and *providers.Error must be matched with errors.Is / errors.As
+    - gocritic
+    - misspell
+    - nolintlint
+    - unconvert
+  settings:
+    errcheck:
+      exclude-functions:
+        # Closing a read-side body or stream cannot lose data; a closure around every deferred Close only adds noise.
+        - (io.ReadCloser).Close
+        - (github.com/danleong1/llm-gateway/internal/providers.Stream).Close
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+issues:
+  # Report every finding, not the first few per linter.
+  max-issues-per-linter: 0
+  max-same-issues: 0

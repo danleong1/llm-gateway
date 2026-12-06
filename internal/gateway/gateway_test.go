@@ -41,7 +41,7 @@ func newHarness(t *testing.T, yaml string, upstreams map[string]http.Handler) *h
 	}
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { rdb.Close() })
+	t.Cleanup(func() { _ = rdb.Close() })
 
 	gw, err := New(cfg, Options{Redis: rdb, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
@@ -71,12 +71,12 @@ func okUpstream(text string) http.Handler {
 		body, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(body), `"stream":true`) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			io.WriteString(w, `data: {"choices":[{"delta":{"content":"`+text+`"}}]}`+"\n\n")
-			io.WriteString(w, `data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`+"\n\n")
-			io.WriteString(w, "data: [DONE]\n\n")
+			_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"`+text+`"}}]}`+"\n\n")
+			_, _ = io.WriteString(w, `data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			return
 		}
-		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"`+text+`"}}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"`+text+`"}}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
 	})
 }
 

@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 -coverprofile=coverage.out ./...
+      - name: Coverage total
+        run: go tool cover -func=coverage.out | tail -1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage.out
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # .env is optional in the compose file (required: false), so no stub is needed.
+      - name: Validate compose file
+        run: docker compose -f deploy/docker-compose.yml config -q
+      - name: Check Prometheus config and alert rules
+        run: |
+          # Use the promtool that ships with the Prometheus image the stack runs.
+          image=$(docker compose -f deploy/docker-compose.yml config --format json | jq -r .services.prometheus.image)
+          promtool() { docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool "$image" "$@"; }
+          promtool check config /etc/prometheus/prometheus.yml
+          promtool check rules /etc/prometheus/alerts.yml
+      - name: Check Grafana JSON
+        run: find deploy/grafana -name '*.json' -exec jq empty {} +
+
+  vuln:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: golang/govulncheck-action@v1
+        with:
+          # The newest 1.26 patch, as shipped by the Dockerfile's golang:1.26 image; go.mod's 1.26.0 would flag stdlib fixes the image already has.
+          go-version-input: "1.26"

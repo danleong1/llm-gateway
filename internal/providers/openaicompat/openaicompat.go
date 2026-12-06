@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 
@@ -110,7 +111,7 @@ type stream struct {
 
 func (s *stream) Next() (*providers.Chunk, error) {
 	_, data, err := s.sse.Next()
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		// OpenAI-compatible streams always end with [DONE]; ending without it
 		// means the connection dropped mid-response.
 		return nil, &providers.Error{Provider: s.name, Message: "stream ended without [DONE]", Retryable: true}

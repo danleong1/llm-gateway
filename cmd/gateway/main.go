@@ -38,12 +38,16 @@ func run(configPath string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	defer shutdownTracing(context.Background())
+	defer func() {
+		if err := shutdownTracing(context.Background()); err != nil {
+			log.Warn("tracing shutdown failed; buffered spans may be lost", "err", err)
+		}
+	}()
 
 	opts := gateway.Options{Logger: log}
 	if cfg.Redis.Addr != "" {
 		opts.Redis = redis.NewClient(&redis.Options{Addr: cfg.Redis.Addr})
-		defer opts.Redis.Close()
+		defer func() { _ = opts.Redis.Close() }()
 	} else {
 		log.Warn("redis.addr not set: rate limits and budgets are disabled")
 	}

@@ -39,8 +39,14 @@ func TestBreakerOpensOnFailureRate(t *testing.T) {
 
 	// After OpenDuration: half-open, exactly HalfOpenProbes probes allowed.
 	c.advance(10 * time.Second)
-	if !b.Allow() || !b.Allow() || b.Allow() {
-		t.Fatal("half-open should allow exactly 2 probes")
+	if !b.Allow() {
+		t.Fatal("half-open should allow the 1st of 2 probes")
+	}
+	if !b.Allow() {
+		t.Fatal("half-open should allow the 2nd of 2 probes")
+	}
+	if b.Allow() {
+		t.Fatal("half-open should refuse a 3rd probe")
 	}
 	b.Record(true)
 	b.Record(true)
@@ -86,8 +92,14 @@ func TestBreakerWindowResets(t *testing.T) {
 
 func TestRetryBudget(t *testing.T) {
 	r := NewRetryBudget(0.5, 2)
-	if !r.TryRetry() || !r.TryRetry() || r.TryRetry() {
-		t.Fatal("burst of 2 then empty")
+	if !r.TryRetry() {
+		t.Fatal("1st retry of the burst of 2 should be allowed")
+	}
+	if !r.TryRetry() {
+		t.Fatal("2nd retry of the burst of 2 should be allowed")
+	}
+	if r.TryRetry() {
+		t.Fatal("3rd retry should be refused: the burst is spent")
 	}
 	r.OnRequest()
 	if r.TryRetry() {

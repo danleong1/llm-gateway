@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -27,7 +28,7 @@ func TestSSEReader(t *testing.T) {
 			t.Fatalf("event %d = (%q, %q), want (%q, %q)", i, ev, data, w.event, w.data)
 		}
 	}
-	if _, _, err := r.Next(); err != io.EOF {
+	if _, _, err := r.Next(); !errors.Is(err, io.EOF) {
 		t.Fatalf("want io.EOF, got %v", err)
 	}
 }
