@@ -9,7 +9,7 @@ How a chat request moves through the gateway, which package does what, and which
 | Route | Handler |
 |---|---|
 | `POST /v1/chat/completions` | `serveChat` |
-| `GET /v1/models` | `serveModels` (lists configured route names) |
+| `GET /v1/models` | `serveModels` (lists route names and the allowed `provider/model` targets) |
 | `GET /metrics` | `Metrics.Handler` (OpenMetrics, with exemplars) |
 | `GET /healthz` | always 200 |
 | `GET /readyz` | `serveReady` (pings Redis only under `fail_closed`) |
@@ -20,9 +20,9 @@ How a chat request moves through the gateway, which package does what, and which
 2. **Authenticate.** `auth.Authenticator.Authenticate` hashes the bearer key with `auth.HashKey` and looks up the `Principal` (team and key). 401 on failure.
 3. **Parse.** Read at most `maxBodyBytes` and call `openai.ParseRequest`. 400 on failure.
 4. **Allow.** `Principal.Allows` checks the key's model allowlist. 403 on failure.
-5. **Resolve.** `Gateway.resolve` maps a route name to its target chain, or a `provider/model` string to one target. Each `target` carries its `router.Breaker`. 404 on failure.
+5. **Resolve.** `Gateway.resolve` maps a route name to its target chain, or a `provider/model` string to one target if `config.Targets` allows it (a route target or a provider `models` entry). Each `target` carries its `router.Breaker`. 404 on failure.
 6. **Admit.** `admit` (`internal/gateway/admission.go`), skipped when Redis is not configured:
-   - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`. 429 on rejection.
+   - `admitRate` builds buckets with `rateBuckets` and charges them all with one `ratelimit.Limiter.Take`, and `setRateLimitHeaders` reports what is left. 429 on rejection.
    - `holdBudget` reserves `estCostMicros` with `budget.Monthly.Reserve`. 402 on rejection, and `admit` refunds the TPM charge.
    - Redis errors in either step go to `redisDown`, which applies `redis.failure_mode`.
 7. **Forward.** `forward` (`internal/gateway/forward.go`) walks `attemptPlan`. Per attempt: spend a retry with `RetryBudget.TryRetry` (after the first), skip if `Breaker.Allow` is false, back off with `router.Backoff` only when retrying the same target, then call `tryComplete` or `tryStream`. A committed attempt returns; otherwise `classify` decides whether to try again.
@@ -32,7 +32,7 @@ How a chat request moves through the gateway, which package does what, and which
 
 | Package | Responsibility |
 |---|---|
-| `cmd/gateway` | Loads config, starts tracing, connects Redis, serves, drains on SIGTERM (30s). Flag: `-config`. |
+| `cmd/gateway` | Loads config, starts tracing, connects Redis, runs the budget hold sweeper, serves, drains on SIGTERM (30s). Flag: `-config`. |
 | `cmd/mock-provider` | OpenAI-compatible fake with runtime faults at `/admin/faults`. Flag: `-addr` (default `:9000`). |
 | `cmd/gwctl` | `genkey` and `hash <key>`. |
 | `internal/gateway` | HTTP handlers and the request pipeline above. [README](../internal/gateway/README.md) |
@@ -58,14 +58,18 @@ One rule, one function. Extend the owner; do not write a second version.
 | How a key is hashed | `auth.HashKey` |
 | May this key use this model? | `auth.Principal.Allows` |
 | Which targets does a model name map to? | `Gateway.resolve` |
+| Which concrete `provider/model` targets exist at all | `config.Config.Targets` |
 | Prompt token estimate | `openai.Request.EstimatePromptTokens` |
 | Output token cap | `openai.Request.MaxOutputTokens`, falling back to `defaults.max_tokens` in `serveChat` |
 | Which buckets a request draws from, and their keys | `rateBuckets` |
 | All-or-none bucket charge | `ratelimit.Limiter.Take` (`take.lua`) |
+| `x-ratelimit-remaining-*` headers | `setRateLimitHeaders`, from the `Take` decision |
 | TPM reconciliation | `refundTokens` → `ratelimit.Limiter.Adjust` (`adjust.lua`) |
 | Worst-case cost to hold | `Gateway.estCostMicros` |
 | Does the hold fit the budget? | `budget.Monthly.Reserve` |
 | Release the hold and record spend | `budget.Monthly.Settle`, called only from `settle` |
+| Release holds whose request never settled | `budget.Monthly.Sweep`, called only from `Gateway.SweepHolds` |
+| How long a hold lives (default and floor) | `config.Config.MaxRequestDuration` |
 | Tokens and micro-dollars to charge | `result.tokens`, `pricing.Table.Micros` |
 | What happens when Redis is down during admission | `redisDown` |
 | Which target each attempt goes to | `attemptPlan` |
@@ -86,6 +90,8 @@ One rule, one function. Extend the owner; do not write a second version.
 | Key | Written by | Notes |
 |---|---|---|
 | `rl:{<team>}:team:rpm`, `:team:tpm`, `:key:<key-id>:rpm`, `:key:<key-id>:tpm` | `take.lua`, `adjust.lua` | Hash `{tokens, ts}`. Only buckets with a limit above 0 exist. |
-| `budget:{<team>}:<YYYY-MM>` | `reserveSrc`, `settleSrc` in `budget.go` | Hash `{spent, reserved}` in micro-dollars. Month is UTC from the gateway clock. |
+| `budget:{<team>}:<YYYY-MM>` | `reserveSrc`, `settleSrc`, `sweepSrc` in `budget.go` | Hash `{spent, reserved}` in micro-dollars. Month is UTC from the gateway clock. |
+| `budget:{<team>}:<YYYY-MM>:holds` | same | Sorted set of unsettled holds: member = request ID, score = expiry in ms (Redis `TIME` + `budget.hold_ttl`). |
+| `budget:{<team>}:<YYYY-MM>:hold_amounts` | same | Hash request ID → held micro-dollars, the amount `settleSrc` or `sweepSrc` releases. |
 
 The `{<team>}` hash tag keeps every key a script touches on one Redis Cluster slot.

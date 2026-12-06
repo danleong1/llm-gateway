@@ -4,7 +4,9 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ type Config struct {
 	Timeouts  Timeouts                  `yaml:"timeouts"`
 	Teams     []Team                    `yaml:"teams"`
 	Redis     Redis                     `yaml:"redis"`
+	Budget    Budget                    `yaml:"budget"`
 	Pricing   pricing.Table             `yaml:"pricing"` // keyed by "provider/model"
 
 	Retry          Retry          `yaml:"retry"`
@@ -49,6 +52,12 @@ type Redis struct {
 	FailureMode string `yaml:"failure_mode"`
 }
 
+// Budget controls how holds orphaned by a crashed replica are released.
+type Budget struct {
+	HoldTTL       time.Duration `yaml:"hold_ttl"`       // unsettled holds are released after this; must exceed MaxRequestDuration
+	SweepInterval time.Duration `yaml:"sweep_interval"` // how often each replica releases expired holds
+}
+
 // Team owns API keys. Its limits are shared by all of its keys.
 type Team struct {
 	ID  string `yaml:"id"`
@@ -62,7 +71,7 @@ type Team struct {
 }
 
 // BudgetMicros is the monthly budget in micro-dollars.
-func (t *Team) BudgetMicros() int64 { return int64(t.MonthlyBudgetUSD * 1_000_000) }
+func (t *Team) BudgetMicros() int64 { return int64(math.Round(t.MonthlyBudgetUSD * 1_000_000)) }
 
 // Key is a virtual API key. Only its SHA-256 hash is stored.
 type Key struct {
@@ -78,6 +87,9 @@ type ProviderConfig struct {
 	Type      string `yaml:"type"`
 	BaseURL   string `yaml:"base_url"`
 	APIKeyEnv string `yaml:"api_key_env"`
+	// Models are callable directly as "provider/model", in addition to the
+	// targets of every route. Any other model is rejected.
+	Models []string `yaml:"models"`
 }
 
 // APIKey reads the provider's key from the environment variable named in config.
@@ -155,6 +167,15 @@ func (c *Config) applyDefaults() {
 	if c.Timeouts.Total == 0 {
 		c.Timeouts.Total = 120 * time.Second
 	}
+	setDefault(&c.Budget.HoldTTL, c.MaxRequestDuration()+time.Minute)
+	setDefault(&c.Budget.SweepInterval, 30*time.Second)
+}
+
+// MaxRequestDuration is the longest a request can spend forwarding: every
+// attempt runs to timeouts.total, with the longest backoff between them.
+func (c *Config) MaxRequestDuration() time.Duration {
+	attempts := time.Duration(c.Retry.MaxAttempts)
+	return attempts*c.Timeouts.Total + (attempts-1)*c.Retry.BackoffMax
 }
 
 func setDefault[T comparable](v *T, def T) {
@@ -172,9 +193,18 @@ func (c *Config) validate() error {
 		if p.BaseURL == "" {
 			return fmt.Errorf("provider %q: base_url is required", name)
 		}
+		if slices.Contains(p.Models, "") {
+			return fmt.Errorf("provider %q: empty model name", name)
+		}
 	}
 	if c.Redis.FailureMode != "fail_open" && c.Redis.FailureMode != "fail_closed" {
 		return fmt.Errorf("redis.failure_mode must be fail_open or fail_closed")
+	}
+	if c.Budget.HoldTTL <= c.MaxRequestDuration() {
+		return fmt.Errorf("budget.hold_ttl %s must exceed the longest a request can run (%s)", c.Budget.HoldTTL, c.MaxRequestDuration())
+	}
+	if c.Budget.SweepInterval < 0 {
+		return fmt.Errorf("budget.sweep_interval must be positive")
 	}
 	seen := map[string]bool{}
 	for _, t := range c.Teams {
@@ -216,6 +246,23 @@ func (c *Config) checkTarget(t string) error {
 		return fmt.Errorf("target %q: unknown provider %q", t, prov)
 	}
 	return nil
+}
+
+// Targets lists, sorted and without duplicates, every "provider/model" a
+// request may reach: the targets of every route plus each provider's models.
+// It bounds the target and model metric labels and the set of breakers.
+func (c *Config) Targets() []string {
+	var targets []string
+	for _, r := range c.Routes {
+		targets = append(targets, r.Targets...)
+	}
+	for name, p := range c.Providers {
+		for _, m := range p.Models {
+			targets = append(targets, name+"/"+m)
+		}
+	}
+	slices.Sort(targets)
+	return slices.Compact(targets)
 }
 
 // SplitTarget splits "provider/model" at the first slash.

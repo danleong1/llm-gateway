@@ -71,7 +71,7 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request) {
 	if maxOut <= 0 {
 		maxOut = g.cfg.Defaults.MaxTokens
 	}
-	adm := &admission{principal: principal, targets: targets, estPrompt: req.EstimatePromptTokens(), estOutput: maxOut}
+	adm := &admission{requestID: rl.id, principal: principal, targets: targets, estPrompt: req.EstimatePromptTokens(), estOutput: maxOut}
 	if !g.admit(ctx, w, adm) {
 		return
 	}

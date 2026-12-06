@@ -10,8 +10,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"sort"
-	"sync"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/danleong1/llm-gateway/internal/auth"
@@ -31,19 +31,16 @@ import (
 const maxBodyBytes = 10 << 20
 
 type Gateway struct {
-	cfg       *config.Config
-	auth      *auth.Authenticator
-	providers map[string]providers.Provider
-	rdb       *redis.Client
-	limiter   *ratelimit.Limiter // nil when Redis is not configured
-	budgets   *budget.Monthly    // nil when Redis is not configured
-	retries   *router.RetryBudget
-	m         *telemetry.Metrics
-	tracer    trace.Tracer
-	log       *slog.Logger
-
-	mu       sync.Mutex
-	breakers map[string]*router.Breaker // per "provider/model" target
+	cfg     *config.Config
+	auth    *auth.Authenticator
+	targets map[string]target // every allowed "provider/model", from config.Targets
+	rdb     *redis.Client
+	limiter *ratelimit.Limiter // nil when Redis is not configured
+	budgets *budget.Monthly    // nil when Redis is not configured
+	retries *router.RetryBudget
+	m       *telemetry.Metrics
+	tracer  trace.Tracer
+	log     *slog.Logger
 }
 
 // Options carries the gateway's external dependencies.
@@ -74,26 +71,24 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		opts.Metrics = telemetry.NewMetrics()
 	}
 	g := &Gateway{
-		cfg:       cfg,
-		auth:      authn,
-		providers: ps,
-		rdb:       opts.Redis,
-		retries:   router.NewRetryBudget(cfg.Retry.BudgetRatio, cfg.Retry.BudgetBurst),
-		m:         opts.Metrics,
-		tracer:    otel.Tracer("llm-gateway"),
-		log:       opts.Logger,
-		breakers:  map[string]*router.Breaker{},
+		cfg:     cfg,
+		auth:    authn,
+		targets: map[string]target{},
+		rdb:     opts.Redis,
+		retries: router.NewRetryBudget(cfg.Retry.BudgetRatio, cfg.Retry.BudgetBurst),
+		m:       opts.Metrics,
+		tracer:  otel.Tracer("llm-gateway"),
+		log:     opts.Logger,
 	}
 	if opts.Redis != nil {
 		g.limiter = ratelimit.New(opts.Redis)
-		g.budgets = budget.NewMonthly(opts.Redis)
+		g.budgets = budget.NewMonthly(opts.Redis, cfg.Budget.HoldTTL)
 	}
-	// Create breakers for configured targets up front so their state shows in
-	// metrics before the first request.
-	for _, r := range cfg.Routes {
-		for _, t := range r.Targets {
-			g.breaker(t)
-		}
+	// Only these targets can ever be resolved, so breakers and target labels
+	// stay bounded by config; their state shows in metrics before the first request.
+	for _, name := range cfg.Targets() {
+		prov, model, _ := config.SplitTarget(name)
+		g.targets[name] = target{name: name, provider: ps[prov], model: model, breaker: g.newBreaker(name)}
 	}
 	return g, nil
 }
@@ -147,25 +142,20 @@ type target struct {
 	breaker  *router.Breaker
 }
 
-// breaker returns the circuit breaker for a target, creating it on first use.
-func (g *Gateway) breaker(name string) *router.Breaker {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	b, ok := g.breakers[name]
-	if !ok {
-		gauge := g.m.CircuitState.WithLabelValues(name)
-		gauge.Set(0)
-		b = router.NewBreaker(g.cfg.CircuitBreaker, func(s router.State) {
-			gauge.Set(float64(s))
-			g.log.Warn("circuit breaker state changed", "target", name, "state", s.String())
-		})
-		g.breakers[name] = b
-	}
-	return b
+// newBreaker returns a circuit breaker for a target, reporting its state in
+// gateway_circuit_state.
+func (g *Gateway) newBreaker(name string) *router.Breaker {
+	gauge := g.m.CircuitState.WithLabelValues(name)
+	gauge.Set(0)
+	return router.NewBreaker(g.cfg.CircuitBreaker, func(s router.State) {
+		gauge.Set(float64(s))
+		g.log.Warn("circuit breaker state changed", "target", name, "state", s.String())
+	})
 }
 
 // resolve maps the client's model to targets: a logical route ("smart") gives
-// its configured chain; "provider/model" addresses one target directly.
+// its configured chain; "provider/model" addresses one target directly, and
+// only if config allows it (config.Targets).
 func (g *Gateway) resolve(model string) ([]target, error) {
 	names := []string{model}
 	if r, ok := g.cfg.Routes[model]; ok {
@@ -173,31 +163,31 @@ func (g *Gateway) resolve(model string) ([]target, error) {
 	}
 	out := make([]target, 0, len(names))
 	for _, n := range names {
-		prov, m, ok := config.SplitTarget(n)
-		p, found := g.providers[prov]
-		if !ok || !found || m == "" {
+		t, ok := g.targets[n]
+		if !ok {
 			return nil, fmt.Errorf("unknown model %q", model)
 		}
-		out = append(out, target{name: n, provider: p, model: m, breaker: g.breaker(n)})
+		out = append(out, t)
 	}
 	return out, nil
 }
 
+// serveModels lists every model resolve accepts: the routes and the allowed
+// concrete targets.
 func (g *Gateway) serveModels(w http.ResponseWriter, _ *http.Request) {
 	type model struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
 		OwnedBy string `json:"owned_by"`
 	}
-	ids := make([]string, 0, len(g.cfg.Routes))
+	data := make([]model, 0, len(g.cfg.Routes)+len(g.targets))
 	for name := range g.cfg.Routes {
-		ids = append(ids, name)
+		data = append(data, model{ID: name, Object: "model", OwnedBy: "llm-gateway"})
 	}
-	sort.Strings(ids)
-	data := make([]model, 0, len(ids))
-	for _, id := range ids {
-		data = append(data, model{ID: id, Object: "model", OwnedBy: "llm-gateway"})
+	for name, t := range g.targets {
+		data = append(data, model{ID: name, Object: "model", OwnedBy: t.provider.Name()})
 	}
+	slices.SortFunc(data, func(a, b model) int { return strings.Compare(a.ID, b.ID) })
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 }

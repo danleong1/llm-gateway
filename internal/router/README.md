@@ -27,7 +27,7 @@ States: `Closed` → `Open` → `HalfOpen` → `Closed` (or back to `Open`).
 3. **A retry is spent before the attempt and refunded if not sent.** `forward` calls `TryRetry` for every attempt after the first, and `Refund` when the target's breaker then refuses it.
 4. **`OnRequest` runs once per incoming request.** It deposits `budget_ratio` tokens, capped at `budget_burst`.
 5. **Backoff only when retrying the same target.** Moving to a different target is immediate. `Backoff(n, base, max)` returns a uniform random duration in `[0, min(max, base·2^(n-1))]`.
-6. **Breakers are keyed by `provider/model` target name**, created by `Gateway.breaker`.
+6. **Breakers are keyed by `provider/model` target name**, one per entry in `config.Targets`, created once by `Gateway.newBreaker` in `gateway.New`.
 
 ## Owners
 

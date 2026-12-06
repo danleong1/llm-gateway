@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 // admission is what was reserved for a request before it was forwarded, so it
 // can be reconciled with real usage afterwards.
 type admission struct {
+	requestID string // also the budget hold's ID
 	principal *auth.Principal
 	targets   []target
 	estPrompt int
@@ -28,25 +30,38 @@ type admission struct {
 
 func (a *admission) estTokens() int { return a.estPrompt + a.estOutput }
 
-// rateBuckets lists the buckets a request draws from. All keys share the team's
-// hash tag so the Lua script stays on one Redis Cluster slot.
-func rateBuckets(p *auth.Principal, tokens int) (all, tpm []ratelimit.Bucket) {
+// rateBuckets lists the buckets a request draws from, by dimension. All keys
+// share the team's hash tag so the Lua script stays on one Redis Cluster slot.
+func rateBuckets(p *auth.Principal, tokens int) (rpm, tpm []ratelimit.Bucket) {
 	prefix := "rl:{" + p.Team.ID + "}"
-	add := func(suffix string, limit, cost int, isTPM bool) {
-		if limit <= 0 {
-			return
-		}
-		b := ratelimit.Bucket{Key: prefix + suffix, Capacity: float64(limit), Cost: float64(cost)}
-		all = append(all, b)
-		if isTPM {
-			tpm = append(tpm, b)
+	add := func(to *[]ratelimit.Bucket, suffix string, limit, cost int) {
+		if limit > 0 {
+			*to = append(*to, ratelimit.Bucket{Key: prefix + suffix, Capacity: float64(limit), Cost: float64(cost)})
 		}
 	}
-	add(":team:rpm", p.Team.RPM, 1, false)
-	add(":team:tpm", p.Team.TPM, tokens, true)
-	add(":key:"+p.Key.ID+":rpm", p.Key.RPM, 1, false)
-	add(":key:"+p.Key.ID+":tpm", p.Key.TPM, tokens, true)
-	return all, tpm
+	add(&rpm, ":team:rpm", p.Team.RPM, 1)
+	add(&tpm, ":team:tpm", p.Team.TPM, tokens)
+	add(&rpm, ":key:"+p.Key.ID+":rpm", p.Key.RPM, 1)
+	add(&tpm, ":key:"+p.Key.ID+":tpm", p.Key.TPM, tokens)
+	return rpm, tpm
+}
+
+// setRateLimitHeaders reports, per dimension, the least remaining across its
+// buckets. remaining is nil when the request was refused, which reports 0. A
+// dimension with no limited bucket gets no header.
+func setRateLimitHeaders(h http.Header, rpm, tpm []ratelimit.Bucket, remaining []int64) {
+	set := func(name string, buckets, offset int) {
+		if buckets == 0 {
+			return
+		}
+		var least int64
+		if remaining != nil {
+			least = minInt64(remaining[offset : offset+buckets])
+		}
+		h.Set(name, strconv.FormatInt(least, 10))
+	}
+	set("X-Ratelimit-Remaining-Requests", len(rpm), 0)
+	set("X-Ratelimit-Remaining-Tokens", len(tpm), len(rpm))
 }
 
 // estCostMicros is the worst-case cost of the request: the estimated tokens
@@ -79,7 +94,7 @@ func (g *Gateway) admit(ctx context.Context, w http.ResponseWriter, a *admission
 
 func (g *Gateway) holdBudget(ctx context.Context, w http.ResponseWriter, a *admission) bool {
 	team := a.principal.Team
-	hold, st, err := g.budgets.Reserve(ctx, team.ID, team.BudgetMicros(), g.estCostMicros(a))
+	hold, st, err := g.budgets.Reserve(ctx, team.ID, a.requestID, team.BudgetMicros(), g.estCostMicros(a))
 	switch {
 	case errors.Is(err, budget.ErrExceeded):
 		g.m.BudgetRejected.WithLabelValues(team.ID).Inc()
@@ -101,11 +116,12 @@ func (g *Gateway) holdBudget(ctx context.Context, w http.ResponseWriter, a *admi
 }
 
 func (g *Gateway) admitRate(ctx context.Context, w http.ResponseWriter, a *admission) bool {
-	all, tpm := rateBuckets(a.principal, a.estTokens())
-	d, err := g.limiter.Take(ctx, all)
+	rpm, tpm := rateBuckets(a.principal, a.estTokens())
+	d, err := g.limiter.Take(ctx, slices.Concat(rpm, tpm))
 	switch {
 	case errors.Is(err, ratelimit.ErrExceedsCapacity):
 		g.m.RateLimited.WithLabelValues(a.principal.Team.ID).Inc()
+		setRateLimitHeaders(w.Header(), rpm, tpm, nil)
 		openai.WriteError(w, http.StatusTooManyRequests, "rate_limit_exceeded",
 			fmt.Sprintf("request needs ~%d tokens, more than this key's per-minute token limit; lower max_tokens", a.estTokens()))
 		return false
@@ -116,14 +132,13 @@ func (g *Gateway) admitRate(ctx context.Context, w http.ResponseWriter, a *admis
 		g.m.RateLimited.WithLabelValues(a.principal.Team.ID).Inc()
 		secs := int(math.Ceil(d.RetryAfter.Seconds()))
 		w.Header().Set("Retry-After", strconv.Itoa(max(secs, 1)))
+		setRateLimitHeaders(w.Header(), rpm, tpm, nil)
 		openai.WriteError(w, http.StatusTooManyRequests, "rate_limit_exceeded",
 			fmt.Sprintf("rate limit reached for team %q; retry after %s", a.principal.Team.ID, d.RetryAfter.Round(time.Millisecond)))
 		return false
 	}
 	a.tpm = tpm
-	if len(d.Remaining) > 0 {
-		w.Header().Set("X-Ratelimit-Remaining", strconv.FormatInt(minInt64(d.Remaining), 10))
-	}
+	setRateLimitHeaders(w.Header(), rpm, tpm, d.Remaining)
 	return true
 }
 

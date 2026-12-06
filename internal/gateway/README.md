@@ -6,20 +6,23 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 
 | File | Holds |
 |---|---|
-| `gateway.go` | `New`, `Handler`, `serveReady`, `serveModels`, `resolve`, per-target breakers |
+| `gateway.go` | `New` (builds every allowed target and its breaker), `Handler`, `serveReady`, `serveModels`, `resolve`, `newBreaker` |
 | `chat.go` | `serveChat`, the pipeline |
 | `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
 | `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers |
 | `observe.go` | `observe`, `statusRecorder`, request IDs |
+| `holds.go` | `SweepHolds`, the periodic release of expired budget holds |
 
 ## Admission invariants
 
 1. **Rate limits first, then budget.** If `holdBudget` rejects after `admitRate` charged, `admit` refunds the full token estimate.
-2. **One `Limiter.Take` per request** with every bucket from `rateBuckets`. Buckets with a limit of 0 are omitted.
-3. **The hold is the worst case:** estimated tokens priced at the most expensive target in the chain (`estCostMicros`).
-4. **`settle` runs after every admitted request,** on a context detached from the client, and settles the hold even when nothing was served (cost 0).
-5. **Redis errors during admission go through `redisDown`.** `fail_open` lets the request through unmetered; `fail_closed` returns 503. Both count `gateway_redis_errors_total`. Errors during `settle` are logged and counted only.
-6. Without Redis configured, `admit` is a no-op and no holds exist.
+2. **One `Limiter.Take` per request** with every bucket from `rateBuckets` (RPM buckets, then TPM). Buckets with a limit of 0 are omitted.
+3. **Rate-limit headers come from that `Take`.** `setRateLimitHeaders` sets `x-ratelimit-remaining-requests` and `x-ratelimit-remaining-tokens` to the least remaining across that dimension's buckets, on every admitted response. A 429 reports both as 0; it carries `Retry-After` only when waiting helps (not for `ErrExceedsCapacity`). A dimension with no limit gets no header.
+4. **The hold is the worst case:** estimated tokens priced at the most expensive target in the chain (`estCostMicros`).
+5. **`settle` runs after every admitted request,** on a context detached from the client, and settles the hold even when nothing was served (cost 0).
+6. **Redis errors during admission go through `redisDown`.** `fail_open` lets the request through unmetered; `fail_closed` returns 503. Both count `gateway_redis_errors_total`. Errors during `settle` are logged and counted only; a hold that could not be settled is released by the sweeper once it expires.
+7. Without Redis configured, `admit` is a no-op, no holds exist and `SweepHolds` returns at once.
+8. **The hold ID is the request ID** (`admission.requestID`), so a hold in Redis can be matched to its access-log line.
 
 ## Forwarding invariants
 
@@ -28,12 +31,13 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 3. **Open breakers are skipped without an attempt.** If no attempt was made at all, the client gets 503 `no_healthy_providers` with `Retry-After`.
 4. **A non-stream response commits when it is written.** Nothing is written to the client until an attempt succeeds.
 5. **A stream commits on its first chunk.** `tryStream` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
-6. **A client disconnect is final.** `classify` returns `errClientGone`; no further attempts, and the breaker records success.
+6. **A client disconnect is final.** The request context cancels the upstream call; `classify` returns `errClientGone`; no further attempts, and the breaker records success. A stream settles with the output produced so far (`result.tokens`).
 7. **Each attempt is bounded by `timeouts.total`.** Attempt latency and outcome for streams are measured to the first token.
 
 ## Observability invariants
 
 - Metric labels come from config or fixed sets: team, route or target name, status, outcome, direction. `rl.model` is set only after `resolve` succeeds.
+- **`resolve` accepts only routes and `config.Targets`** (every route's targets plus each provider's `models`). Any other `provider/model` is 404 `model_not_found`, so a caller cannot mint new target or model labels or breakers. `New` builds every target and its breaker up front; `/v1/models` lists the same set.
 - The access log records IDs, tokens and cost. Never prompt or completion text, never the bearer key.
 
 ## Tests
@@ -41,6 +45,7 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 `gateway_test.go` builds a real `Gateway` with `newHarness`: YAML config, `httptest` upstreams (`okUpstream`, `failing`, `counting`) and `miniredis`.
 
 - `TestRequiresAPIKey`, `TestRateLimitedPerKey`, `TestTPMReconciledWithActualUsage`, `TestBudgetHoldsAndSettles`, `TestMetricsExposed`
+- `TestRateLimitHeadersReportTightestBucket`, `TestRateLimitHeadersOmitUnlimitedDimension`, `TestRequestAboveTokenCapacityHasNoRetryAfter`
 
 `failover_test.go`:
 
@@ -48,7 +53,21 @@ The HTTP front door. It runs each chat request through authenticate â†’ parse â†
 - `TestStreamFailsOverBeforeFirstToken`, `TestMidStreamFailureIsReportedInBand`
 - `TestCircuitOpensAndSkipsTarget`, `TestAllTargetsFail`
 
-## Known gaps
+`models_test.go`:
 
-- `resolve` accepts any `provider/model` string whose provider is configured, so a key without a `models` allowlist can create new `model` and `target` label values and new breakers.
-- No test covers the `fail_open` and `fail_closed` paths in `redisDown`.
+- `TestUnlistedConcreteModelIsNotFound`: route targets and provider `models` resolve; anything else is 404, never reaches an upstream and never becomes a label.
+- `TestModelsListsRoutesAndAllowedTargets`
+
+`holds_test.go`:
+
+- `TestSweeperReleasesOrphanedHold`: a hold nobody settles is released after its TTL, counted in `gateway_budget_holds_swept_total`, and `SweepHolds` stops with its context.
+
+`disconnect_test.go`:
+
+- `TestClientDisconnectCancelsUpstreamAndSettlesPartialOutput`: the client hangs up after the first chunk; the upstream sees its request cancelled and the hold settles at the estimated prompt plus the streamed output.
+
+`redis_test.go` (miniredis closed mid-test):
+
+- `TestRedisDownAtAdmissionFailOpenServesUnmetered`: 200, no rate-limit headers, one error each for `ratelimit` and `budget`.
+- `TestRedisDownAtAdmissionFailClosedRejects`: 503 `service_unavailable`, upstream never called, `/readyz` 503.
+- `TestRedisDownAtSettlementStillServes`: both modes serve the response and count the failed settle; once Redis is back, the sweeper releases the hold.

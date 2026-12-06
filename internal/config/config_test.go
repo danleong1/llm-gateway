@@ -1,0 +1,137 @@
+package config
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDefaults(t *testing.T) {
+	c, err := Parse([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Listen != ":8080" || c.Redis.FailureMode != "fail_open" || c.Defaults.MaxTokens != 1024 {
+		t.Errorf("listen %q, failure_mode %q, max_tokens %d", c.Listen, c.Redis.FailureMode, c.Defaults.MaxTokens)
+	}
+	if want := (Timeouts{Connect: 2 * time.Second, FirstToken: 30 * time.Second, Total: 120 * time.Second}); c.Timeouts != want {
+		t.Errorf("timeouts = %+v, want %+v", c.Timeouts, want)
+	}
+	if want := (Retry{MaxAttempts: 3, BackoffBase: 100 * time.Millisecond, BackoffMax: 2 * time.Second, BudgetRatio: 0.2, BudgetBurst: 10}); c.Retry != want {
+		t.Errorf("retry = %+v, want %+v", c.Retry, want)
+	}
+	if want := (CircuitBreaker{Window: 30 * time.Second, MinRequests: 10, FailureRate: 0.5, OpenDuration: 15 * time.Second, HalfOpenProbes: 2}); c.CircuitBreaker != want {
+		t.Errorf("circuit_breaker = %+v, want %+v", c.CircuitBreaker, want)
+	}
+	// 3 attempts × 120s + 2 backoffs × 2s, plus a minute.
+	if want := (Budget{HoldTTL: 7*time.Minute + 4*time.Second, SweepInterval: 30 * time.Second}); c.Budget != want {
+		t.Errorf("budget = %+v, want %+v", c.Budget, want)
+	}
+}
+
+func TestHoldTTLDefaultFollowsRetriesAndTimeouts(t *testing.T) {
+	c, err := Parse([]byte(`
+retry: {max_attempts: 2, backoff_max: 5s}
+timeouts: {total: 10s}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MaxRequestDuration() != 25*time.Second {
+		t.Errorf("MaxRequestDuration = %s, want 25s (2 × 10s + 5s)", c.MaxRequestDuration())
+	}
+	if c.Budget.HoldTTL != 85*time.Second {
+		t.Errorf("hold_ttl = %s, want 1m25s", c.Budget.HoldTTL)
+	}
+}
+
+func TestExplicitValuesAreKept(t *testing.T) {
+	c, err := Parse([]byte(`
+listen: ":9999"
+redis: {failure_mode: fail_closed}
+defaults: {max_tokens: 64}
+budget: {hold_ttl: 1h, sweep_interval: 5s}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Listen != ":9999" || c.Redis.FailureMode != "fail_closed" || c.Defaults.MaxTokens != 64 ||
+		c.Budget != (Budget{HoldTTL: time.Hour, SweepInterval: 5 * time.Second}) {
+		t.Errorf("explicit values overwritten: %+v", c)
+	}
+}
+
+func TestUnknownKeysAreRejected(t *testing.T) {
+	_, err := Parse([]byte(`retry: {max_attempt: 3}`))
+	if err == nil || !strings.Contains(err.Error(), "max_attempt") {
+		t.Fatalf("err = %v, want the misspelt key named", err)
+	}
+}
+
+func TestValidationErrors(t *testing.T) {
+	const providers = "providers: {a: {type: openai, base_url: \"http://a\"}}\n"
+	for _, tc := range []struct {
+		name, yaml, want string
+	}{
+		{"unknown provider type", `providers: {a: {type: gemini, base_url: "http://a"}}`, `unknown type "gemini"`},
+		{"missing base_url", `providers: {a: {type: openai}}`, "base_url is required"},
+		{"empty provider model", `providers: {a: {type: openai, base_url: "http://a", models: [""]}}`, "empty model name"},
+		{"bad failure mode", `redis: {failure_mode: maybe}`, "failure_mode"},
+		{"team without id", `teams: [{rpm: 1}]`, "empty id"},
+		{"duplicate team", `teams: [{id: t}, {id: t}]`, `duplicate team "t"`},
+		{"soft limit above 100", `teams: [{id: t, soft_limit_pct: 101}]`, "soft_limit_pct"},
+		{"route without targets", providers + `routes: {m: {targets: []}}`, `route "m": no targets`},
+		{"target without model", providers + `routes: {m: {targets: [a]}}`, "must be provider/model"},
+		{"target with unknown provider", providers + `routes: {m: {targets: [b/x]}}`, `unknown provider "b"`},
+		{"pricing for unknown provider", providers + `pricing: {b/x: {input: 1}}`, "pricing:"},
+		{"hold_ttl not above the longest request", `budget: {hold_ttl: 6m4s}`, "hold_ttl"},
+		{"negative sweep interval", `budget: {sweep_interval: -1s}`, "sweep_interval"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestExampleConfigsAreValid(t *testing.T) {
+	for _, path := range []string{"../../config.example.yaml", "../../deploy/gateway.yaml"} {
+		if _, err := Load(path); err != nil {
+			t.Errorf("%s: %v", path, err)
+		}
+	}
+}
+
+func TestTargetsAreRouteTargetsPlusProviderModels(t *testing.T) {
+	c, err := Parse([]byte(`
+providers:
+  a: {type: openai, base_url: "http://a", models: [direct, x]}
+  b: {type: anthropic, base_url: "http://b"}
+routes:
+  m: {targets: [a/x, b/y]}
+  n: {targets: [b/y]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := c.Targets(), []string{"a/direct", "a/x", "b/y"}; !slices.Equal(got, want) {
+		t.Errorf("Targets() = %v, want %v", got, want)
+	}
+}
+
+// Budgets in cents must convert exactly: truncating the float product loses a
+// micro-dollar on values like $2.01.
+func TestBudgetMicrosIsExact(t *testing.T) {
+	for _, tc := range []struct {
+		usd  float64
+		want int64
+	}{{0, 0}, {0.05, 50_000}, {2.01, 2_010_000}, {4.35, 4_350_000}, {1000.07, 1_000_070_000}} {
+		team := Team{MonthlyBudgetUSD: tc.usd}
+		if got := team.BudgetMicros(); got != tc.want {
+			t.Errorf("BudgetMicros(%v) = %d, want %d", tc.usd, got, tc.want)
+		}
+	}
+}
