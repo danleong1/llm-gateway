@@ -4,30 +4,163 @@ A self-hosted gateway that every LLM request in an organization runs through.
 
 Clients talk to one **OpenAI-compatible** endpoint. The gateway authenticates the caller with a virtual API key, enforces **per-team rate limits and budgets**, routes the request to a provider (**OpenAI, Anthropic, or a local Ollama model**), **fails over** when a provider is slow or down, and records **metrics and traces** for every request.
 
-> Status: early development. See the roadmap below.
-
 ## Why
 
-Once more than one team ships LLM features, the same problems appear everywhere:
+Once more than one team ships LLM features, the same problems show up everywhere:
 
-- One team's batch job eats the shared provider rate limit and everyone else gets 429s.
+- One team's batch job uses up the shared provider rate limit, and everyone else gets 429s.
 - Nobody knows which team spent what until the invoice arrives.
-- A provider has an outage and every feature that depends on it goes down with it.
-- Latency, token throughput and error rates live in five different dashboards, or none.
+- A provider has an outage, and every feature that depends on it goes down too.
+- Latency, token throughput and error rates are spread across five dashboards, or missing entirely.
 
 A gateway solves these once, in infrastructure, instead of in every service.
 
-## Planned features
+## Architecture
 
-- OpenAI-compatible `/v1/chat/completions`, streaming and non-streaming
-- Provider adapters: OpenAI, Anthropic (with request/stream translation), Ollama
-- Virtual API keys grouped into teams
-- Distributed RPM / TPM limits (Redis token bucket, atomic Lua)
-- Monthly USD budgets with reserve-then-settle accounting
-- Fallback chains with retries, jittered backoff, retry budgets and circuit breakers
-- Prometheus metrics, OpenTelemetry traces, Grafana dashboards
-- A fault-injecting mock provider for repeatable failover and load tests
+```mermaid
+flowchart LR
+    C[Client / OpenAI SDK] -->|HTTP + SSE| A
 
-## Tech
+    subgraph GW[Gateway replica, stateless]
+      A[Auth: hashed virtual key] --> L[Rate limits: RPM / TPM]
+      L --> B[Budget hold]
+      B --> R[Router: target chain]
+      R --> CB{Circuit breaker per target}
+      CB --> P[Provider adapters]
+      P --> S[Settle: real usage + cost]
+    end
 
-Go · Redis · Prometheus · OpenTelemetry · Grafana · Jaeger · Docker Compose
+    L <--> RD[(Redis)]
+    B <--> RD
+    S --> RD
+    P --> O[OpenAI]
+    P --> AN[Anthropic]
+    P --> OL[Ollama]
+    P --> M[Mock provider: fault injection]
+    GW -->|/metrics| PR[Prometheus] --> GF[Grafana]
+    GW -->|OTLP| J[Jaeger] --> GF
+```
+
+What happens to each request:
+
+1. **Authenticate.** `Authorization: Bearer gw-...` is SHA-256 hashed and looked up. Config stores only hashes.
+2. **Admit.** One Redis Lua script charges every token bucket the request draws from (team and key, requests and tokens), either all of them or none. Token cost is estimated as prompt plus `max_tokens`.
+3. **Hold budget.** The worst-case cost is reserved against the team's monthly budget. A request is admitted only if `spent + reserved + estimate ≤ limit`.
+4. **Forward.** The request walks the route's target chain. Retryable failures (5xx, 429, timeouts, dropped connections) move to the next target. Targets with an open circuit are skipped.
+5. **Settle.** The token estimate and the budget hold are replaced with the usage the provider actually reported.
+
+## Quickstart
+
+Requirements: Go 1.26+, Docker, and [Ollama](https://ollama.com) on the host.
+
+```bash
+ollama pull llama3.2
+make up          # gateway, mock provider, Redis, Prometheus, Grafana, Jaeger
+```
+
+```bash
+curl localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer gw-dev-search" \
+  -d '{"model": "local", "messages": [{"role": "user", "content": "Hello!"}]}'
+```
+
+Any OpenAI SDK works unmodified:
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="gw-dev-search")
+for chunk in client.chat.completions.create(model="local", stream=True,
+        messages=[{"role": "user", "content": "Count to five"}]):
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+| | |
+|---|---|
+| Gateway | http://localhost:8080 |
+| Grafana dashboard | http://localhost:3000/d/llm-gateway |
+| Jaeger traces | http://localhost:16686 |
+| Prometheus | http://localhost:9090 |
+| Mock provider faults | http://localhost:9000/admin/faults |
+
+To use the real cloud providers, copy `.env.example` to `.env`, add your keys, and add their targets to a route in `deploy/gateway.yaml`.
+
+## Failover demo
+
+The `demo` route sends traffic to the mock provider first and falls back to Ollama:
+
+```bash
+./scripts/failover-demo.sh
+```
+
+The script makes the mock fail every request. The first few requests show `X-Gateway-Attempts: 2` (the mock failed, Ollama served). Then the mock's circuit breaker opens and requests go straight to Ollama (`attempts: 1`). After the mock recovers and the open period ends, half-open probes close the breaker and traffic returns to the mock. Every step shows up in Grafana and Jaeger.
+
+## Configuration
+
+Everything lives in one YAML file. See [`config.example.yaml`](config.example.yaml) for local runs and [`deploy/gateway.yaml`](deploy/gateway.yaml) for the compose stack.
+
+```yaml
+routes:
+  smart:
+    targets: [anthropic/claude-sonnet-5-5, openai/<model>, ollama/llama3.2]
+
+teams:
+  - id: search
+    rpm: 60
+    tpm: 100000
+    monthly_budget_usd: 50
+    soft_limit_pct: 80
+    keys:
+      - id: search-prod
+        hash: sha256:...      # go run ./cmd/gwctl genkey
+        models: [smart]       # optional allowlist
+```
+
+## Design decisions
+
+**Atomic multi-bucket rate limiting.** Checking the team and key buckets separately lets two replicas each pass a check and then both spend the last slot. A single Lua script reads, refills and decrements every bucket in one step, and changes nothing if any bucket is short. It uses Redis server time, so clock skew between replicas doesn't matter. Bucket keys share a `{team}` hash tag so the script also works on Redis Cluster.
+
+**Estimate, then reconcile tokens.** Tokens-per-minute must be charged before the response exists. The gateway charges prompt plus `max_tokens` and refunds the difference once the provider reports real usage. An under-estimate puts the bucket into debt, which delays that team's next request.
+
+**Reserve-then-settle budgets.** This works like a card authorization hold. Concurrent requests can't overspend, because each one reserves its worst case: the estimated tokens at the most expensive target in its chain. Money is stored as `int64` micro-dollars, never floats.
+
+**Streaming failover has a deadline: the first byte.** The gateway waits for an upstream's first chunk, bounded by `first_token`, before committing to that target. Until then it can fail over. After that, the response belongs to that target, and a failure can only be reported in-band as an SSE error event.
+
+**Retries are budgeted.** If 30% of requests fail and each is retried twice, an outage multiplies load on the providers that are still healthy. The retry budget caps sustained retries at about 20% of traffic. Moving to a different target happens immediately; retrying the same target waits a full-jitter backoff.
+
+**Circuit breakers per target.** A target whose failure rate crosses a threshold is skipped for `open_duration`. Requests then fail over immediately instead of each waiting for a timeout. Half-open probes decide when to trust the target again.
+
+**Fail-open by default.** If Redis is down, requests are served unmetered and the gap is counted in `gateway_redis_errors_total`. Set `failure_mode: fail_closed` if overspending is worse than downtime.
+
+**Low-cardinality metrics.** Labels are only teams, targets and status codes, which are all bounded by config. Exemplars on the latency histograms link a slow bucket in Grafana straight to its trace in Jaeger.
+
+## Observability
+
+- **Metrics:** requests by status, latency, time to first token, upstream attempts by outcome, failovers, tokens and cost by team and target, rate-limit and budget rejections, budget utilization, circuit state, Redis errors.
+- **Traces:** one span per request, with child spans for admission, every upstream attempt (`gen_ai.*` attributes) and settlement. Incoming `traceparent` headers are honored.
+- **Alerts:** multi-window burn-rate alerts for a 99.5% availability SLO, an alert when a circuit stays open, and a near-budget alert.
+- **Logs:** one JSON access line per request with IDs, tokens and cost. Prompts and completions are never logged.
+
+## Development
+
+```bash
+make test    # go test -race ./...
+make run     # run the gateway on the host against `make up`'s Redis
+```
+
+Tests never call real providers. Upstreams are `httptest` servers and Redis is `miniredis`, including concurrency tests showing that racing requests can't over-admit rate limits or overcommit budgets.
+
+## Roadmap
+
+- [x] OpenAI-compatible proxy with streaming
+- [x] Anthropic adapter (text messages, streaming)
+- [x] Virtual keys, teams, model allowlists
+- [x] Distributed RPM / TPM limits
+- [x] Monthly budgets with reserve/settle
+- [x] Fallback chains, retry budget, circuit breakers, first-token timeout
+- [x] Prometheus, OpenTelemetry, Grafana, SLO alerts
+- [ ] Load-test results (k6) and gateway overhead benchmarks
+- [ ] Postgres usage ledger and admin API for teams and keys
+- [ ] Tool calling through the Anthropic adapter
+- [ ] Release budget holds orphaned by a crashed replica
+- [ ] Weighted and latency-aware routing, hedged requests
+- [ ] Multiple gateway replicas behind a load balancer in compose
