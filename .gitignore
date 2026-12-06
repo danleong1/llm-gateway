@@ -11,3 +11,9 @@
 .DS_Store
 .idea/
 .vscode/
+
+# agent worktrees
+/.claude/worktrees/
+
+# agent worktrees
+/.claude/worktrees/

@@ -1,0 +1,52 @@
+# router
+
+The resilience primitives `forward` uses: a circuit breaker per target, one retry budget shared by all requests on a replica, and full-jitter backoff. All state is in memory and per replica.
+
+## What it decides
+
+- Whether a target may take traffic now (`Breaker.Allow`) and how its state changes after an outcome (`Breaker.Record`).
+- Whether a request may make another attempt at all (`RetryBudget.TryRetry`).
+- How long to wait before retrying the same target (`Backoff`).
+
+Which target each attempt goes to is decided by `attemptPlan` in `internal/gateway/forward.go`. Whether an error is retryable is decided by `classify` there and `providers.IsRetryable`.
+
+## Breaker
+
+States: `Closed` → `Open` → `HalfOpen` → `Closed` (or back to `Open`).
+
+- **Closed → Open** when, within `window`, at least `min_requests` outcomes were recorded and the failure share reaches `failure_rate`. The window resets once it has elapsed.
+- **Open → HalfOpen** on the first `Allow` after `open_duration`.
+- **HalfOpen** lets `half_open_probes` requests through. All succeed → `Closed`. Any failure → `Open` again.
+- A `Record` that arrives while `Open` (a slow request started before the trip) is ignored.
+- State changes call `onChange`, which the gateway uses to set `gateway_circuit_state` and log.
+
+## Invariants
+
+1. **Every `Allow` that returns true gets exactly one `Record`.** Half-open probe slots are counted in `Allow`; a missing `Record` leaves a slot used forever. `forward` records `true` when it abandons an attempt during backoff, because that is not the target's fault.
+2. **`Record(ok)` means "the target did not fail".** Client errors (4xx that are not retryable) and client disconnects record `true`.
+3. **A retry is spent before the attempt and refunded if not sent.** `forward` calls `TryRetry` for every attempt after the first, and `Refund` when the target's breaker then refuses it.
+4. **`OnRequest` runs once per incoming request.** It deposits `budget_ratio` tokens, capped at `budget_burst`.
+5. **Backoff only when retrying the same target.** Moving to a different target is immediate. `Backoff(n, base, max)` returns a uniform random duration in `[0, min(max, base·2^(n-1))]`.
+6. **Breakers are keyed by `provider/model` target name**, created by `Gateway.breaker`.
+
+## Owners
+
+| Decision | Owner |
+|---|---|
+| Breaker state machine | `Breaker.Allow`, `Breaker.Record` |
+| Retry admission | `RetryBudget.TryRetry`, `RetryBudget.Refund`, `RetryBudget.OnRequest` |
+| Backoff delay | `Backoff` |
+| Attempt order | `attemptPlan` (gateway) |
+| Retryable or not | `classify` (gateway), `providers.IsRetryable` |
+
+## Tests
+
+`router_test.go`, with a fake clock assigned to `Breaker.now`:
+
+- `TestBreakerOpensOnFailureRate`: stays closed below `min_requests`, opens at the threshold, allows exactly `half_open_probes`, closes on success, reports `Open, HalfOpen, Closed`.
+- `TestBreakerFailedProbeReopens`
+- `TestBreakerWindowResets`
+- `TestRetryBudget`
+- `TestBackoffBounds`
+
+Gateway-level coverage in `internal/gateway/failover_test.go`: `TestCircuitOpensAndSkipsTarget`, `TestAllTargetsFail` (attempt plan `a, b, a`).

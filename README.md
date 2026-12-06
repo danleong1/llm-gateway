@@ -149,6 +149,8 @@ make run     # run the gateway on the host against `make up`'s Redis
 
 Tests never call real providers. Upstreams are `httptest` servers and Redis is `miniredis`, including concurrency tests showing that racing requests can't over-admit rate limits or overcommit budgets.
 
+Contributing: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for setup and workflow, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the request flow and code map.
+
 ## Roadmap
 
 - [x] OpenAI-compatible proxy with streaming

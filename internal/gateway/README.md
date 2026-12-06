@@ -1,0 +1,54 @@
+# gateway
+
+The HTTP front door. It runs each chat request through authenticate → parse → allow → resolve → admit → forward → settle, with `observe` deferred. The step-by-step flow is in [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md#request-flow).
+
+## Files
+
+| File | Holds |
+|---|---|
+| `gateway.go` | `New`, `Handler`, `serveReady`, `serveModels`, `resolve`, per-target breakers |
+| `chat.go` | `serveChat`, the pipeline |
+| `admission.go` | `admit`, `admitRate`, `holdBudget`, `rateBuckets`, `estCostMicros`, `settle`, `refundTokens`, `redisDown` |
+| `forward.go` | `forward`, `attemptPlan`, `tryComplete`, `tryStream`, `classify`, `startAttempt`, error writers |
+| `observe.go` | `observe`, `statusRecorder`, request IDs |
+
+## Admission invariants
+
+1. **Rate limits first, then budget.** If `holdBudget` rejects after `admitRate` charged, `admit` refunds the full token estimate.
+2. **One `Limiter.Take` per request** with every bucket from `rateBuckets`. Buckets with a limit of 0 are omitted.
+3. **The hold is the worst case:** estimated tokens priced at the most expensive target in the chain (`estCostMicros`).
+4. **`settle` runs after every admitted request,** on a context detached from the client, and settles the hold even when nothing was served (cost 0).
+5. **Redis errors during admission go through `redisDown`.** `fail_open` lets the request through unmetered; `fail_closed` returns 503. Both count `gateway_redis_errors_total`. Errors during `settle` are logged and counted only.
+6. Without Redis configured, `admit` is a no-op and no holds exist.
+
+## Forwarding invariants
+
+1. **`attemptPlan` wraps the chain** (`a, b, a, ...`) up to `retry.max_attempts`, so a single-target route still gets retries.
+2. **Only retryable errors move on.** 5xx, 408, 429, 529, transport errors and our own timeouts. A non-retryable upstream 4xx is passed through with its status by `writeUpstreamError`.
+3. **Open breakers are skipped without an attempt.** If no attempt was made at all, the client gets 503 `no_healthy_providers` with `Retry-After`.
+4. **A non-stream response commits when it is written.** Nothing is written to the client until an attempt succeeds.
+5. **A stream commits on its first chunk.** `tryStream` waits for the first chunk, bounded by `timeouts.first_token`. Until then it can fail over. After the first chunk is written, failures are reported in-band with `writeStreamError` (`stream_interrupted`) and `[DONE]` is not sent.
+6. **A client disconnect is final.** `classify` returns `errClientGone`; no further attempts, and the breaker records success.
+7. **Each attempt is bounded by `timeouts.total`.** Attempt latency and outcome for streams are measured to the first token.
+
+## Observability invariants
+
+- Metric labels come from config or fixed sets: team, route or target name, status, outcome, direction. `rl.model` is set only after `resolve` succeeds.
+- The access log records IDs, tokens and cost. Never prompt or completion text, never the bearer key.
+
+## Tests
+
+`gateway_test.go` builds a real `Gateway` with `newHarness`: YAML config, `httptest` upstreams (`okUpstream`, `failing`, `counting`) and `miniredis`.
+
+- `TestRequiresAPIKey`, `TestRateLimitedPerKey`, `TestTPMReconciledWithActualUsage`, `TestBudgetHoldsAndSettles`, `TestMetricsExposed`
+
+`failover_test.go`:
+
+- `TestFailsOverOnRetryableError`, `TestDoesNotFailOverOnClientError`
+- `TestStreamFailsOverBeforeFirstToken`, `TestMidStreamFailureIsReportedInBand`
+- `TestCircuitOpensAndSkipsTarget`, `TestAllTargetsFail`
+
+## Known gaps
+
+- `resolve` accepts any `provider/model` string whose provider is configured, so a key without a `models` allowlist can create new `model` and `target` label values and new breakers.
+- No test covers the `fail_open` and `fail_closed` paths in `redisDown`.
