@@ -1,0 +1,137 @@
+package gateway
+
+import (
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// counting wraps a handler and counts calls.
+func counting(n *atomic.Int64, h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		h.ServeHTTP(w, r)
+	})
+}
+
+func failing(status int) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, `{"error":{"message":"boom"}}`)
+	})
+}
+
+const twoTargets = `
+providers:
+  a: {type: openai, base_url: "{{upstream:a}}"}
+  b: {type: openai, base_url: "{{upstream:b}}"}
+routes: {m: {targets: [a/x, b/y]}}
+timeouts: {first_token: 100ms}
+retry: {backoff_base: 1ms, backoff_max: 2ms}
+circuit_breaker: {min_requests: 2, failure_rate: 0.5, open_duration: 1m}
+teams: [{id: t, keys: [{id: k, hash: "{{hash}}"}]}]
+`
+
+func TestFailsOverOnRetryableError(t *testing.T) {
+	var aCalls, bCalls atomic.Int64
+	h := newHarness(t, twoTargets, map[string]http.Handler{
+		"a": counting(&aCalls, failing(503)),
+		"b": counting(&bCalls, okUpstream("from-b")),
+	})
+	resp, body := h.post(chatBody)
+	if resp.StatusCode != 200 || !strings.Contains(body, "from-b") {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("X-Gateway-Model") != "b/y" || resp.Header.Get("X-Gateway-Attempts") != "2" {
+		t.Errorf("headers: model=%q attempts=%q", resp.Header.Get("X-Gateway-Model"), resp.Header.Get("X-Gateway-Attempts"))
+	}
+}
+
+func TestDoesNotFailOverOnClientError(t *testing.T) {
+	var bCalls atomic.Int64
+	h := newHarness(t, twoTargets, map[string]http.Handler{
+		"a": failing(400),
+		"b": counting(&bCalls, okUpstream("from-b")),
+	})
+	resp, _ := h.post(chatBody)
+	if resp.StatusCode != 400 || bCalls.Load() != 0 {
+		t.Fatalf("status %d, b called %d times; a 400 must not be retried", resp.StatusCode, bCalls.Load())
+	}
+}
+
+func TestStreamFailsOverBeforeFirstToken(t *testing.T) {
+	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush() // headers arrive, tokens never do
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+	h := newHarness(t, twoTargets, map[string]http.Handler{"a": slow, "b": okUpstream("from-b")})
+
+	start := time.Now()
+	resp, body := h.post(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 || !strings.Contains(body, "from-b") || !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Fatalf("%d %q", resp.StatusCode, body)
+	}
+	if strings.Contains(body, `"usage"`) {
+		t.Error("usage chunk sent to a client that did not ask for it")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("failover took %v; the first-token timeout is 100ms", took)
+	}
+}
+
+func TestMidStreamFailureIsReportedInBand(t *testing.T) {
+	var bCalls atomic.Int64
+	dropping := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		// connection ends without [DONE]
+	})
+	h := newHarness(t, twoTargets, map[string]http.Handler{"a": dropping, "b": counting(&bCalls, okUpstream("from-b"))})
+
+	resp, body := h.post(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 || !strings.Contains(body, "partial") {
+		t.Fatalf("%d %q", resp.StatusCode, body)
+	}
+	if bCalls.Load() != 0 {
+		t.Error("must not fail over after output has been sent")
+	}
+	if !strings.Contains(body, "stream_interrupted") || strings.Contains(body, "data: [DONE]") {
+		t.Errorf("want an in-band error event and no [DONE], got %q", body)
+	}
+}
+
+func TestCircuitOpensAndSkipsTarget(t *testing.T) {
+	var aCalls atomic.Int64
+	h := newHarness(t, twoTargets, map[string]http.Handler{
+		"a": counting(&aCalls, failing(503)),
+		"b": okUpstream("from-b"),
+	})
+	for i := 0; i < 5; i++ {
+		if resp, body := h.post(chatBody); resp.StatusCode != 200 {
+			t.Fatalf("request %d: %d %s", i, resp.StatusCode, body)
+		}
+	}
+	// min_requests 2 at 100% failure: the breaker opens after 2 calls and a is skipped after that.
+	if aCalls.Load() != 2 {
+		t.Errorf("a called %d times, want 2", aCalls.Load())
+	}
+}
+
+func TestAllTargetsFail(t *testing.T) {
+	h := newHarness(t, twoTargets, map[string]http.Handler{"a": failing(503), "b": failing(502)})
+	resp, body := h.post(chatBody)
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(body, "all_providers_failed") {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("X-Gateway-Attempts") != "3" {
+		t.Errorf("attempts = %q, want 3 (a, b, a)", resp.Header.Get("X-Gateway-Attempts"))
+	}
+}

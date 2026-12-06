@@ -31,6 +31,20 @@ routes:
 defaults:
   max_tokens: 1024
 
+retry:
+  max_attempts: 3 # total, across the chain (a, b, a, ...)
+  backoff_base: 100ms # full jitter, only when retrying the same target
+  backoff_max: 2s
+  budget_ratio: 0.2 # sustained retries capped at 20% of traffic
+  budget_burst: 10
+
+circuit_breaker:
+  window: 30s
+  min_requests: 10
+  failure_rate: 0.5
+  open_duration: 15s
+  half_open_probes: 2
+
 timeouts:
   connect: 2s
   first_token: 30s # generous: Ollama may need to load the model on first use

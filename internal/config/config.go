@@ -21,6 +21,25 @@ type Config struct {
 	Teams     []Team                    `yaml:"teams"`
 	Redis     Redis                     `yaml:"redis"`
 	Pricing   pricing.Table             `yaml:"pricing"` // keyed by "provider/model"
+
+	Retry          Retry          `yaml:"retry"`
+	CircuitBreaker CircuitBreaker `yaml:"circuit_breaker"`
+}
+
+type Retry struct {
+	MaxAttempts int           `yaml:"max_attempts"` // total attempts per request, across targets
+	BackoffBase time.Duration `yaml:"backoff_base"`
+	BackoffMax  time.Duration `yaml:"backoff_max"`
+	BudgetRatio float64       `yaml:"budget_ratio"` // long-run retries per request
+	BudgetBurst int           `yaml:"budget_burst"` // retries always available in a burst
+}
+
+type CircuitBreaker struct {
+	Window         time.Duration `yaml:"window"`
+	MinRequests    int           `yaml:"min_requests"`
+	FailureRate    float64       `yaml:"failure_rate"`
+	OpenDuration   time.Duration `yaml:"open_duration"`
+	HalfOpenProbes int           `yaml:"half_open_probes"`
 }
 
 type Redis struct {
@@ -117,6 +136,16 @@ func (c *Config) applyDefaults() {
 	if c.Defaults.MaxTokens == 0 {
 		c.Defaults.MaxTokens = 1024
 	}
+	setDefault(&c.Retry.MaxAttempts, 3)
+	setDefault(&c.Retry.BackoffBase, 100*time.Millisecond)
+	setDefault(&c.Retry.BackoffMax, 2*time.Second)
+	setDefault(&c.Retry.BudgetRatio, 0.2)
+	setDefault(&c.Retry.BudgetBurst, 10)
+	setDefault(&c.CircuitBreaker.Window, 30*time.Second)
+	setDefault(&c.CircuitBreaker.MinRequests, 10)
+	setDefault(&c.CircuitBreaker.FailureRate, 0.5)
+	setDefault(&c.CircuitBreaker.OpenDuration, 15*time.Second)
+	setDefault(&c.CircuitBreaker.HalfOpenProbes, 2)
 	if c.Timeouts.Connect == 0 {
 		c.Timeouts.Connect = 2 * time.Second
 	}
@@ -125,6 +154,13 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Timeouts.Total == 0 {
 		c.Timeouts.Total = 120 * time.Second
+	}
+}
+
+func setDefault[T comparable](v *T, def T) {
+	var zero T
+	if *v == zero {
+		*v = def
 	}
 }
 
