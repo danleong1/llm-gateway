@@ -1,4 +1,7 @@
 # Local stack: gateway, mock provider, Redis, Prometheus, Grafana, Jaeger.
+# For load tests (loadtest/) there is also a second gateway replica (gateway-2,
+# same config and Redis) and a second mock provider (mock-b), so failover under
+# load never reaches Ollama or a real provider.
 # Ollama runs natively on the host (for GPU access) and is reached at
 # host.docker.internal:11434.
 name: llm-gateway
@@ -15,12 +18,33 @@ services:
     environment:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     extra_hosts: ["host.docker.internal:host-gateway"]
-    depends_on: [redis, mock, jaeger]
+    depends_on: [redis, mock, mock-b, jaeger]
+
+  # Second replica: shares Redis, so rate limits and budgets are enforced
+  # across both. Used by loadtest/ratelimit.js.
+  gateway-2:
+    build: ..
+    command: ["-config", "/etc/gateway/gateway.yaml"]
+    ports: ["8081:8080"]
+    volumes: ["./gateway.yaml:/etc/gateway/gateway.yaml:ro"]
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on: [redis, mock, mock-b, jaeger]
 
   mock:
     build: ..
     entrypoint: ["/usr/local/bin/mock-provider"]
     ports: ["9000:9000"]
+
+  # Second mock: the fallback target of the `bench` route.
+  mock-b:
+    build: ..
+    entrypoint: ["/usr/local/bin/mock-provider"]
+    ports: ["9001:9000"]
 
   redis:
     image: redis:8.0-alpine

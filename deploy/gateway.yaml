@@ -8,6 +8,9 @@ providers:
   mock:
     type: openai
     base_url: http://mock:9000/v1
+  mock-b: # second mock instance, fallback for the load-test route
+    type: openai
+    base_url: http://mock-b:9000/v1
   openai:
     type: openai
     base_url: https://api.openai.com/v1
@@ -28,9 +31,13 @@ routes:
   # Primary is the mock (inject faults into it); Ollama is the fallback.
   demo:
     targets: [mock/mock-large, ollama/llama3.2]
+  # Load tests (loadtest/): mock to mock, never Ollama or a cloud provider.
+  bench:
+    targets: [mock/mock-large, mock-b/mock-large]
 
 pricing:
   mock/mock-large: { input: 3.00, output: 15.00 }
+  mock-b/mock-large: { input: 3.00, output: 15.00 }
   anthropic/claude-haiku-5-5: { input: 1.00, output: 5.00 }
 
 defaults:
@@ -56,6 +63,7 @@ circuit_breaker:
   half_open_probes: 2
 
 # Local-dev keys: gw-dev-search, gw-dev-support
+# Load-test keys (loadtest/): gw-dev-loadtest, gw-dev-limited, gw-dev-budget
 teams:
   - id: search
     rpm: 120
@@ -73,3 +81,24 @@ teams:
         hash: sha256:3be07b23ca32d803c7ed0b049677a27b72208d042d0e6fa938b57ed894542140
         rpm: 10
         models: [local, demo]
+  # Load tests. Limits high enough that throughput runs are never throttled.
+  - id: loadtest
+    rpm: 1000000
+    keys:
+      - id: loadtest-dev
+        hash: sha256:833e9560d35d33d82551bb5acc01c2effd0c9d23e3cd9792006ffd11c0d82356
+        models: [bench]
+  # Rate-limit accuracy test: a known, small RPM shared by both replicas.
+  - id: limited
+    rpm: 25
+    keys:
+      - id: limited-dev
+        hash: sha256:2c7b931d19e91966f7025c839381b468f1d8b612231f879a2b5a52b2ac8423a5
+        models: [bench]
+  # Budget test: a tiny monthly budget ($0.01 = 10000 micro-dollars).
+  - id: budget
+    monthly_budget_usd: 0.01
+    keys:
+      - id: budget-dev
+        hash: sha256:696a7da3eccf8a714b988e66ec042b5499c331677bf31f4910a8570e2be92b07
+        models: [bench]

@@ -8,4 +8,4 @@ scrape_configs:
   - job_name: gateway
     scrape_protocols: [OpenMetricsText1.0.0] # carries exemplars (trace IDs)
     static_configs:
-      - targets: ["gateway:8080"]
+      - targets: ["gateway:8080", "gateway-2:8080"]

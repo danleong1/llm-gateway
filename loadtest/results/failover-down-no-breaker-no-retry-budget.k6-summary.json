@@ -1,0 +1,236 @@
+{
+    "root_group": {
+        "name": "",
+        "path": "",
+        "id": "d41d8cd98f00b204e9800998ecf8427e",
+        "groups": {},
+        "checks": {
+            "served by a mock": {
+                "name": "served by a mock",
+                "path": "::served by a mock",
+                "id": "3542f04cb11451be2d7039984b5a82e6",
+                "passes": 8001,
+                "fails": 0
+            }
+        }
+    },
+    "metrics": {
+        "checks": {
+            "passes": 8001,
+            "fails": 0,
+            "value": 1
+        },
+        "gw_upstream_attempts_mock_a": {
+            "count": 8001,
+            "rate": 199.9100667048997
+        },
+        "dropped_iterations{scenario:failover}": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count==0": false
+            }
+        },
+        "client_success": {
+            "passes": 8001,
+            "fails": 0,
+            "thresholds": {
+                "rate>=0.99": false
+            },
+            "value": 1
+        },
+        "http_reqs": {
+            "count": 8015,
+            "rate": 200.2598655967718
+        },
+        "gw_client_requests": {
+            "count": 8001,
+            "rate": 199.9100667048997
+        },
+        "http_req_receiving": {
+            "max": 0.136,
+            "avg": 0.031264878353087465,
+            "min": 0.006,
+            "p(50)": 0.031,
+            "p(95)": 0.047,
+            "p(99)": 0.059
+        },
+        "vus": {
+            "value": 1,
+            "min": 1,
+            "max": 1
+        },
+        "http_req_duration{scenario:failover,status:200}": {
+            "p(50)": 2.639,
+            "p(95)": 3.687,
+            "p(99)": 6.381,
+            "max": 82.465,
+            "avg": 2.842229596300443,
+            "min": 0.925,
+            "thresholds": {
+                "p(99)<100": false
+            }
+        },
+        "http_req_duration{scenario:failover}": {
+            "max": 82.465,
+            "avg": 2.842229596300443,
+            "min": 0.925,
+            "p(50)": 2.639,
+            "p(95)": 3.687,
+            "p(99)": 6.381,
+            "thresholds": {
+                "p(99)<100": false
+            }
+        },
+        "unexpected_status": {
+            "count": 0,
+            "rate": 0,
+            "thresholds": {
+                "count==0": false
+            }
+        },
+        "served_by_mock_b": {
+            "count": 8001,
+            "rate": 199.9100667048997
+        },
+        "http_req_sending": {
+            "p(99)": 0.03085999999999993,
+            "max": 1.815,
+            "avg": 0.01805776668746149,
+            "min": 0.001,
+            "p(50)": 0.019,
+            "p(95)": 0.025
+        },
+        "iteration_duration": {
+            "p(99)": 6.637625,
+            "max": 84.42925,
+            "avg": 3.0045302544681967,
+            "min": 0.960792,
+            "p(50)": 2.7945,
+            "p(95)": 3.8825
+        },
+        "data_sent": {
+            "count": 2066000,
+            "rate": 51620.32218626706
+        },
+        "http_req_tls_handshaking": {
+            "avg": 0,
+            "min": 0,
+            "p(50)": 0,
+            "p(95)": 0,
+            "p(99)": 0,
+            "max": 0
+        },
+        "http_req_duration{expected_response:true}": {
+            "avg": 2.8387034310667305,
+            "min": 0.231,
+            "p(50)": 2.637,
+            "p(95)": 3.687,
+            "p(99)": 6.368259999999994,
+            "max": 82.465
+        },
+        "iterations": {
+            "count": 8001,
+            "rate": 199.9100667048997
+        },
+        "http_reqs{scenario:failover}": {
+            "rate": 199.9100667048997,
+            "count": 8001,
+            "thresholds": {
+                "count>=7920": false
+            }
+        },
+        "dropped_iterations": {
+            "rate": 0,
+            "count": 0
+        },
+        "attempts_per_request": {
+            "max": 2,
+            "avg": 2,
+            "min": 2,
+            "p(50)": 2,
+            "p(95)": 2,
+            "p(99)": 2,
+            "thresholds": {
+                "avg<=2": false,
+                "avg>=1.95": false
+            }
+        },
+        "http_req_duration": {
+            "p(95)": 3.687,
+            "p(99)": 6.368259999999994,
+            "max": 82.465,
+            "avg": 2.8387034310667305,
+            "min": 0.231,
+            "p(50)": 2.637
+        },
+        "http_req_waiting": {
+            "p(50)": 2.589,
+            "p(95)": 3.621,
+            "p(99)": 6.285019999999996,
+            "max": 82.377,
+            "avg": 2.7893807860261988,
+            "min": 0.191
+        },
+        "http_req_connecting": {
+            "min": 0,
+            "p(50)": 0,
+            "p(95)": 0,
+            "p(99)": 0,
+            "max": 0.344,
+            "avg": 0.0007321272613849036
+        },
+        "http_req_failed": {
+            "passes": 0,
+            "fails": 8015,
+            "value": 0
+        },
+        "data_received": {
+            "count": 5414935,
+            "rate": 135295.59018281417
+        },
+        "vus_max": {
+            "value": 50,
+            "min": 50,
+            "max": 50
+        },
+        "gw_upstream_attempts_mock_b": {
+            "count": 8001,
+            "rate": 199.9100667048997
+        },
+        "http_req_blocked": {
+            "avg": 0.005537741734248453,
+            "min": 0,
+            "p(50)": 0.004,
+            "p(95)": 0.007,
+            "p(99)": 0.017859999999999928,
+            "max": 1.683
+        }
+    },
+    "setup_data": {
+        "before": {
+            "a": 8000,
+            "b": 2457,
+            "req": 8000
+        },
+        "saved": {
+            "a": {
+                "latency_ms": 0,
+                "tokens_per_sec": 200,
+                "ttft_ms": 0,
+                "error_rate": 0,
+                "error_status": 503,
+                "fail_after_tokens": 0
+            },
+            "b": {
+                "fail_after_tokens": 0,
+                "latency_ms": 0,
+                "tokens_per_sec": 200,
+                "ttft_ms": 0,
+                "error_rate": 0,
+                "error_status": 503
+            }
+        },
+        "startUTC": "2026-12-05T22:32:59.545Z"
+    }
+}

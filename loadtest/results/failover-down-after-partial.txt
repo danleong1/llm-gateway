@@ -1,0 +1,21 @@
+failover under load: variant=down (mock A fault {"error_rate":1,"error_status":503,"latency_ms":0,"ttft_ms":0,"tokens_per_sec":0,"fail_after_tokens":0}), 200 req/s for 40s, gateway http://localhost:8080
+
+client requests:            8001 (gateway counted 8001)
+client success rate:        94.19%
+served by mock A / mock-b:  0 / 7536
+502 / 503 to client:        465 / 0
+attempts per request (hdr): avg 1.015, max 2
+upstream attempts (gateway /metrics): mock A 585, mock-b 7536, total 8121
+upstream load factor:       1.015 upstream attempts per client request
+latency all (ms):           p50 2.02  p95 2.39  p99 3.05  max 18.27
+latency 200s (ms):          p50 2.02  p95 2.39  p99 3.04  max 18.27
+
+run: 2026-12-05T22:30:15.755Z -> 2026-12-05T22:30:55.776Z
+thresholds: 1 FAILED
+  FAIL  client_success: rate>=0.99
+  PASS  attempts_per_request: avg<=1.05
+  PASS  dropped_iterations{scenario:failover}: count==0
+  PASS  http_req_duration{scenario:failover,status:200}: p(99)<100
+  PASS  http_req_duration{scenario:failover}: p(99)<100
+  PASS  http_reqs{scenario:failover}: count>=7920
+  PASS  unexpected_status: count==0

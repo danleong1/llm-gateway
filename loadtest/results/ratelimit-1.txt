@@ -1,0 +1,17 @@
+distributed limits across 2 replicas (http://localhost:8080, http://localhost:8081) sharing one Redis
+
+rpm:    200 concurrent requests, team RPM 25
+        admitted 25 (replica 1: 13, replica 2: 12), 429 175, other 0
+        burst spread: requests started 0.0..27.0 ms after scenario start
+budget: 200 concurrent requests, budget 10000 micro-USD, hold 321 micro-USD/request
+        admitted 32 (cost 9696 micro-USD), 402 168, other 0
+
+run: 2026-12-05T22:33:39.989Z -> 2026-12-05T22:33:40.026Z
+thresholds: ALL PASSED
+  PASS  budget_admitted: count>=31
+  PASS  budget_admitted_cost_micros: count<=10000
+  PASS  budget_other_status: count==0
+  PASS  burst_offset_ms: max<1200
+  PASS  rpm_admitted: count==25
+  PASS  rpm_other_status: count==0
+  PASS  rpm_rejected: count==175

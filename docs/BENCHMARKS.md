@@ -1,0 +1,148 @@
+# Benchmarks
+
+Load-test results for the gateway, measured with the k6 scripts in [`loadtest/`](../loadtest/README.md) against the Docker Compose stack on one laptop. Every number below is copied from the k6 output in [`loadtest/results/`](../loadtest/results/) (`<test>.txt` reports, `<test>.k6-summary.json`, and `runs.log` for run times and exit codes).
+
+All runs were on 2026-12-05 (UTC). Traffic went only to the two mock providers (`bench` route: `mock/mock-large` → `mock-b/mock-large`), never to Ollama or a cloud provider.
+
+## Setup
+
+| | |
+|---|---|
+| Machine | Apple M5, 10 cores, 32 GiB RAM (`hw.memsize` 34359738368), macOS 26.6 (25G72) |
+| Docker | Docker Desktop, engine 29.9.2; VM limited to 10 CPUs and 7.75 GiB |
+| Load generator | k6 v2.4.0, on the same laptop (outside Docker) |
+| Gateway | image built 2026-12-05T21:58Z from commit `00d0e98` plus uncommitted lint-only changes then in the working tree; `deploy/gateway.yaml`. Later commits (up to `f358f1c`) changed budgets and routing; the configs here were re-checked on that build (smoke tests and one `ratelimit.js` run passed) but the numbers were not re-measured |
+| Upstream | `cmd/mock-provider`, set to zero latency (`latency_ms`, `ttft_ms`, `tokens_per_sec` all 0) except where noted |
+| Request | `{"model": "bench", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}`; mock returns 20 completion tokens |
+
+Every request through the gateway did the full production path: key lookup, one Redis Lua call for the rate limit, one for the budget hold, the upstream call, one Redis call to settle the budget (and one to reconcile TPM where a team has a TPM limit), an OTLP span batch to Jaeger, Prometheus metrics, and one JSON access-log line.
+
+Requests go k6 → Docker Desktop port forward → container. "Direct" requests do that hop once (to the mock); "gateway" requests do it once and then one more container-to-container hop (gateway → mock) plus the Redis calls.
+
+## 1. Gateway overhead
+
+`loadtest/overhead.js`, run `overhead`, 2026-12-05T22:13:57Z → 22:25:47Z, all thresholds passed.
+
+The same request was sent straight to the mock and through gateway 1 at fixed arrival rates (k6 `constant-arrival-rate`), 30 s per stage, stages run one after another after a 10 s warm-up. 396,006 requests went through the gateway and 396,006 direct, with 0 failed requests and 0 failed checks (status 200, complete body, `X-Gateway-Model: mock/mock-large`). Every stage reached its target rate with 0 dropped iterations.
+
+Overhead is gateway latency minus direct latency at the same percentile and rate, in milliseconds (full response time; for streams, until `[DONE]`):
+
+| Rate (req/s) | Non-streaming p50 | p95 | p99 | Streaming p50 | p95 | p99 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 0.67 | 1.41 | 1.93 | 0.30 | 1.32 | 1.16 |
+| 500 | 0.55 | 1.16 | 1.92 | −0.07 | −0.42 | 0.17 |
+| 1,000 | 0.01 | 0.63 | 2.65 | 0.02 | −0.31 | −1.02 |
+| 2,000 | 0.16 | 1.57 | 7.57 | 0.43 | 1.00 | 1.84 |
+| 3,000 | 0.29 | 0.75 | 5.44 | 1.01 | 1.75 | 1.14 |
+
+Raw latencies (ms):
+
+| Mode | Rate | Path | Achieved req/s | p50 | p95 | p99 | max | TTFB p50 | TTFB p99 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| non-streaming | 100 | direct | 100.0 | 0.37 | 0.77 | 0.94 | 11.15 | | |
+| non-streaming | 100 | gateway | 100.0 | 1.04 | 2.18 | 2.87 | 11.28 | | |
+| non-streaming | 500 | direct | 500.0 | 0.62 | 0.78 | 0.91 | 13.60 | | |
+| non-streaming | 500 | gateway | 500.0 | 1.17 | 1.94 | 2.83 | 13.08 | | |
+| non-streaming | 1,000 | direct | 1000.0 | 0.64 | 0.73 | 0.92 | 15.65 | | |
+| non-streaming | 1,000 | gateway | 1000.0 | 0.65 | 1.36 | 3.58 | 12.31 | | |
+| non-streaming | 2,000 | direct | 2000.0 | 0.27 | 0.33 | 0.46 | 5.55 | | |
+| non-streaming | 2,000 | gateway | 2000.0 | 0.43 | 1.91 | 8.03 | 75.92 | | |
+| non-streaming | 3,000 | direct | 3000.0 | 0.16 | 0.20 | 0.46 | 6.53 | | |
+| non-streaming | 3,000 | gateway | 3000.0 | 0.44 | 0.95 | 5.89 | 43.73 | | |
+| streaming | 100 | direct | 100.0 | 1.94 | 2.83 | 3.72 | 21.68 | 0.79 | 1.62 |
+| streaming | 100 | gateway | 100.0 | 2.24 | 4.15 | 4.88 | 35.02 | 1.41 | 2.77 |
+| streaming | 500 | direct | 500.0 | 1.18 | 1.93 | 2.40 | 19.94 | 0.45 | 0.83 |
+| streaming | 500 | gateway | 500.0 | 1.11 | 1.51 | 2.57 | 10.04 | 0.69 | 1.71 |
+| streaming | 1,000 | direct | 1000.0 | 0.63 | 1.22 | 2.90 | 11.46 | 0.28 | 2.55 |
+| streaming | 1,000 | gateway | 1000.0 | 0.65 | 0.91 | 1.87 | 29.91 | 0.39 | 1.43 |
+| streaming | 2,000 | direct | 2000.0 | 0.29 | 0.45 | 0.95 | 35.84 | 0.17 | 0.59 |
+| streaming | 2,000 | gateway | 2000.0 | 0.73 | 1.45 | 2.79 | 37.47 | 0.46 | 1.98 |
+| streaming | 3,000 | direct | 3000.0 | 0.30 | 1.03 | 6.24 | 225.41 | 0.15 | 5.39 |
+| streaming | 3,000 | gateway | 3000.0 | 1.31 | 2.78 | 7.38 | 32.01 | 0.85 | 5.58 |
+
+**Saturation probe** (run `overhead-saturation`, 20 s stages, 2026-12-05T22:25:58Z → 22:29:28Z, expected to fail thresholds, exit 99):
+
+| Mode | Rate | Path | Achieved req/s | Dropped | p50 | p95 | p99 | Overhead p50 / p99 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| non-streaming | 4,000 | gateway | 4000.1 | 0 | 0.49 | 0.85 | 3.46 | 0.36 / 2.91 |
+| non-streaming | 5,000 | gateway | 5000.1 | 0 | 0.67 | 1.22 | 4.84 | 0.54 / 3.22 |
+| streaming | 4,000 | gateway | 4000.1 | 0 | 3.03 | 13.08 | 27.93 | 2.67 / 23.61 |
+| streaming | 5,000 | gateway | 4946.4 | 1072 | 51.32 | 219.91 | 280.24 | 50.78 / 242.76 |
+| streaming | 5,000 | direct | 4996.9 | 64 | 0.55 | 6.64 | 37.48 | |
+
+**What this shows.** Up to 3,000 req/s the gateway's full admission path (two Redis Lua calls before forwarding, one after) added at most 1.01 ms at p50 and at most 7.57 ms at p99. Many differences are within run-to-run noise: some are negative, because direct and gateway stages ran at different moments, and direct p50 at 100–1,000 req/s is *higher* than at 2,000–3,000 req/s (the laptop is less warmed up at low load). Non-streaming still held 5,000 req/s with 0.54 ms p50 overhead. Streaming is the limit: at 4,000 req/s gateway p50 rose to 3.03 ms, and at 5,000 req/s the gateway path fell behind (1,072 dropped iterations, p50 51 ms) while the direct path still kept up. On this laptop the gateway's streaming ceiling is between 4,000 and 5,000 req/s; k6, both mocks, Redis and Jaeger shared the same 10 cores, so this is a ceiling of the whole setup, not of the gateway alone.
+
+## 2. Failover under load
+
+`loadtest/failover.js`: 200 req/s for 40 s through gateway 1's `bench` route while mock A (primary) returns 503. "Upstream load factor" is upstream attempts per client request, from the gateway's own `gateway_upstream_attempts_total` (it matched the sum of `X-Gateway-Attempts` in every run). Shipped config: `max_attempts: 3`, retry budget `budget_ratio: 0.2`, `budget_burst: 10`; breaker `window: 30s`, `min_requests: 5`, `failure_rate: 0.5`, `open_duration: 15s`, `half_open_probes: 2`.
+
+| Run (UTC) | Mock A fault | Gateway config | Client success | 502s | Upstream load factor | Served by A / B | p50 / p99 (ms) | Thresholds |
+|---|---|---|---:|---:|---:|---|---|---|
+| `failover-partial` 22:29:35–22:30:15 | 30% → 503 | shipped | 90.28% | 778 | 1.201 | 5616 / 1607 | 2.01 / 3.18 | pass |
+| `failover-partial-rep2` 22:34:13–22:34:53 | 30% → 503 | shipped | 90.15% | 788 | 1.201 | 5605 / 1608 | 2.04 / 3.08 | pass |
+| `failover-partial-rep3` 22:34:53–22:35:33 | 30% → 503 | shipped | 90.25% | 780 | 1.200 | 5621 / 1599 | 2.03 / 3.11 | pass |
+| `failover-down-fresh-window` 22:36:08–22:36:49 | 100% → 503 | shipped | 99.96% | 3 | 1.000 | 0 / 7998 | 1.99 / 3.03 | pass |
+| `failover-down-after-partial` 22:30:15–22:30:55 | 100% → 503 | shipped | 94.19% | 465 | 1.015 | 0 / 7536 | 2.02 / 3.05 | **fail** (success < 99%) |
+
+Ablation: the same tests against a gateway run on the host (`:8082`) with the breaker, then also the retry budget, switched off (`loadtest/ablation/`):
+
+| Run (UTC) | Mock A fault | Breaker | Retry budget | Client success | 502s | Upstream load factor | p50 / p99 (ms) |
+|---|---|---|---|---:|---:|---:|---|
+| `failover-partial-no-breaker` 22:30:58–22:31:39 | 30% | off | 20% | 90.41% | 767 | 1.200 | 2.47 / 4.86 |
+| `failover-down-no-breaker` 22:31:39–22:32:19 | 100% | off | 20% | 20.09% | 6393 | 1.201 | 2.49 / 3.91 |
+| `failover-partial-no-breaker-no-retry-budget` 22:32:19–22:32:59 | 30% | off | off | 100.00% | 0 | 1.307 | 2.62 / 4.01 |
+| `failover-down-no-breaker-no-retry-budget` 22:32:59–22:33:39 | 100% | off | off | 100.00% | 0 | 2.000 | 2.64 / 6.38 |
+
+(The ablation gateway runs outside Docker, so its latencies are not comparable with the rows above.)
+
+**What this shows.**
+
+- **The retry budget caps amplification at 1.20×.** With 30% of primary requests failing, every failure would need a retry (1.31× without the budget). Wherever the retry budget was the limit (the five runs where the breaker stayed closed), upstream load stayed at 1.200–1.201×, including with the primary fully down and no breaker, where it would otherwise be 2.00×.
+- **That cap costs client success when the fallback is healthy.** The budget counts a move to a *different* target as a retry. With 30% primary errors, ~10% of client requests got 502 (778–788 per 8,000) although mock-b was healthy; with the primary fully down and no breaker, 80% got 502.
+- **The breaker is what makes a hard-down primary cheap.** Starting from a fresh breaker window, it opened within the first requests, after which traffic skipped mock A (7 attempts on A in 40 s, only half-open probes after that): 99.96% success at 1.000×. The 3 failures were the first requests, made while the retry budget was empty after the earlier runs.
+- **The breaker is slow to open when the failure starts mid-window** (`failover-down-after-partial`, the one failing run). That run started right after a 30%-error run, so the breaker's 30 s window already held ~2,000 outcomes at ~30% failures. Mock A went fully down at 22:30:15.7 and the breaker opened at 22:30:18.67: 2.9 s and ~580 requests later (585 attempts on mock A). With the retry budget limiting retries to 20%, 465 of those requests got 502 (59, 160, 160 and 107 per second in the gateway access log), and none after it opened. See "Issues found".
+- Failover added no visible latency: p99 stayed at 3.03–3.18 ms in every in-Docker run.
+
+## 3. Distributed rate limits and budgets across replicas
+
+`loadtest/ratelimit.js`, three runs, Redis state reset before each (`ratelimit-1` 22:33:39–22:33:40, `ratelimit-2` 22:33:40–22:33:40, `ratelimit-3` 22:33:40–22:33:41; all thresholds passed). Each run fires two concurrent bursts, one request per VU, odd VUs to gateway 8080 and even VUs to gateway 8081, both sharing one Redis.
+
+| Run | RPM burst: requests | Team RPM | 200 | 429 | Other | Admitted on replica 1 / 2 | Burst spread |
+|---|---:|---:|---:|---:|---:|---|---:|
+| 1 | 200 | 25 | 25 | 175 | 0 | 13 / 12 | 0–27 ms |
+| 2 | 200 | 25 | 25 | 175 | 0 | 12 / 13 | 0–32 ms |
+| 3 | 200 | 25 | 25 | 175 | 0 | 14 / 11 | 0–8 ms |
+
+| Run | Budget burst: requests | Budget (micro-USD) | Hold per request | 200 | 402 | Other | Admitted cost (client) | Redis `spent` / `reserved` after |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 200 | 10,000 | 321 | 32 | 168 | 0 | 9,696 | 9,696 / 0 |
+| 2 | 200 | 10,000 | 321 | 32 | 168 | 0 | 9,696 | 9,696 / 0 |
+| 3 | 200 | 10,000 | 321 | 32 | 168 | 0 | 9,696 | 9,696 / 0 |
+
+**What this shows.** The token bucket is atomic across replicas: with 200 simultaneous requests split over two gateways, exactly 25 (the RPM) were admitted in every run, divided between the replicas differently each time, and all 175 others got 429. A token refills every 2.4 s, and every burst started within 32 ms, so no refill could have inflated the count. Budgets never overspent: each request held its worst case (321 micro-dollars), 32 were admitted (more than ⌊10000/321⌋ = 31, because holds released by early finishers made room for one more), and the real cost, 9,696, stayed under 10,000. The client-side cost matched Redis exactly, and `reserved` returned to 0, so no hold leaked.
+
+## Issues found
+
+Reported, not fixed (no Go code was changed for these benchmarks).
+
+1. **Breaker detection depends on where in its window a failure starts.** `Breaker.Record` (`internal/router/breaker.go`) counts outcomes in a tumbling 30 s window and trips on the cumulative failure share. A target that hard-fails late in a busy window needs enough failures to pull the whole window's share to 50%: 2.9 s and ~580 requests at 200 req/s here, during which the 20% retry budget turns ~80% of requests into 502s (`failover-down-after-partial`). The opposite also happens: right after a window resets (or the breaker closes), `min_requests: 5` judges the target on a handful of outcomes. In two short trial runs before the recorded ones (gateway 1 log, 22:09:01Z and 22:10:13Z–22:10:43Z), a 30% error rate opened the breaker within the first few requests, and a failed half-open probe kept it open; a quick simulation of the trip rule gives ~32% odds per window of tripping at 30% errors. A sliding window or a decaying failure rate, plus a larger `min_requests`, would make detection independent of window position.
+2. **The retry budget treats failover to a different target as a retry.** With a healthy fallback, the budget made 10% of requests fail at 30% primary errors and 80% fail with the primary down when the breaker was not open (ablation). The breaker hides this once it opens, but not in the gap described in issue 1. Exempting the first move to a different target, or budgeting only same-target retries, would keep the amplification cap without failing requests the fallback could serve.
+3. **The retry budget only refills with traffic.** After the 30% runs drained it, it stayed empty through 35 s of idle time, so the first failures of the next run had no retry tokens (the 3 failed requests in `failover-down-fresh-window`). Minor.
+
+No errors, leaks or saturation were seen below 4,000 req/s: none of the 226,670 gateway-1 log lines Docker kept for the overhead window (22:13–22:29Z) was a warning or error, `gateway_redis_errors_total` stayed at zero on both replicas, every budget hold was settled (`reserved` 0 for every team after ~1.2 million requests), and after the runs gateway 1 was back to 21 goroutines and a 21 MB heap with 0 in-flight requests.
+
+## Caveats
+
+- One laptop runs everything: k6, both gateways, both mocks, Redis, Prometheus, Grafana and Jaeger. They compete for the same 10 cores, and other work on the laptop at the time (including builds by other tools) adds noise. Each configuration ran once (the 30% failover case three times); differences under ~1 ms are within noise.
+- Docker Desktop networking (a port forward from macOS into the VM) is on both the direct and the gateway path; the gateway path has one more hop inside Docker. On Linux, or in production networking, absolute numbers will differ.
+- The mock answers instantly with a fixed 20-token response. Real providers take hundreds of milliseconds to seconds, which hides overhead of this size; these numbers isolate the gateway's own cost and are not end-to-end LLM latency.
+- Overhead is a difference of percentiles from two separate stages, not a per-request measurement.
+- Every request is traced and exported to Jaeger, and access-logged; that cost is included.
+- Breakers and the retry budget are per replica and in memory; failover runs used only gateway 1.
+- Numbers are relative: use them to compare the gateway with and without a hop, or one configuration with another, not as a throughput promise.
+
+## Candidate resume bullets
+
+- Load-tested a Go LLM gateway with k6: at 100–3,000 req/s against a zero-latency mock upstream, the full request path (auth, two Redis Lua admission calls, budget settlement, tracing) added at most 1.0 ms at p50 and 7.6 ms at p99 over calling the upstream directly, across 396,006 gateway requests with zero errors.
+- Verified distributed rate limiting across two gateway replicas sharing Redis: 200 concurrent requests against a 25 RPM limit admitted exactly 25 in 3 of 3 runs, and a $0.01 monthly budget under 200 concurrent requests never overspent ($0.009696 admitted, every hold settled).
+- Measured failover with fault injection: the retry budget held upstream amplification at 1.20× under a 30% primary error rate (1.31× without it; 2.00× with the primary down and no breaker or budget), the circuit breaker kept 99.96% success with the primary fully down, and the tests exposed a breaker-window flaw that let a mid-window outage cause 465 failed requests over 2.9 s.
