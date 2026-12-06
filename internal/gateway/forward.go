@@ -12,6 +12,10 @@ import (
 	"github.com/danleong1/llm-gateway/internal/openai"
 	"github.com/danleong1/llm-gateway/internal/providers"
 	"github.com/danleong1/llm-gateway/internal/router"
+	"github.com/danleong1/llm-gateway/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -58,7 +62,7 @@ func attemptPlan(targets, maxAttempts int) []int {
 // nothing has been written to the client yet. Targets whose circuit breaker is
 // open are skipped without an attempt. Retrying the same target waits a
 // jittered backoff; moving to a different target does not.
-func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *openai.Request, targets []target) result {
+func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *openai.Request, targets []target, start time.Time) result {
 	g.retries.OnRequest()
 	var lastErr error
 	prev := -1
@@ -90,7 +94,7 @@ func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *opena
 		var err error
 		var committed bool
 		if req.Stream {
-			res, err, committed = g.tryStream(ctx, w, req, t, attempts)
+			res, err, committed = g.tryStream(ctx, w, req, t, attempts, start)
 		} else {
 			res, err, committed = g.tryComplete(ctx, w, req, t, attempts)
 		}
@@ -106,6 +110,7 @@ func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *opena
 			writeUpstreamError(w, err)
 			return res
 		}
+		g.m.Failovers.WithLabelValues(t.name).Inc()
 		g.log.Warn("upstream attempt failed", "target", t.name, "attempt", attempts, "err", err)
 	}
 
@@ -122,6 +127,7 @@ func (g *Gateway) forward(ctx context.Context, w http.ResponseWriter, req *opena
 }
 
 func (g *Gateway) tryComplete(ctx context.Context, w http.ResponseWriter, req *openai.Request, t *target, attempt int) (result, error, bool) {
+	ctx, done := g.startAttempt(ctx, t, attempt)
 	actx, cancel := context.WithTimeoutCause(ctx, g.cfg.Timeouts.Total, errAttemptTimeout)
 	defer cancel()
 
@@ -129,9 +135,11 @@ func (g *Gateway) tryComplete(ctx context.Context, w http.ResponseWriter, req *o
 	if err != nil {
 		err = classify(ctx, actx, t, err)
 		t.breaker.Record(!providers.IsRetryable(err))
+		done(err)
 		return result{}, err, false
 	}
 	t.breaker.Record(true)
+	done(nil)
 	setRouteHeaders(w, t, attempt)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(resp.Body)
@@ -142,7 +150,8 @@ func (g *Gateway) tryComplete(ctx context.Context, w http.ResponseWriter, req *o
 // this target. Until that first byte is sent to the client the attempt can
 // still fail over; after it, the response belongs to this target and a failure
 // can only be reported in-band as an SSE error event.
-func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *openai.Request, t *target, attempt int) (result, error, bool) {
+func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *openai.Request, t *target, attempt int, start time.Time) (result, error, bool) {
+	ctx, done := g.startAttempt(ctx, t, attempt)
 	actx, cancel := context.WithTimeoutCause(ctx, g.cfg.Timeouts.Total, errAttemptTimeout)
 	defer cancel()
 	sctx, scancel := context.WithCancelCause(actx)
@@ -166,9 +175,14 @@ func (g *Gateway) tryStream(ctx context.Context, w http.ResponseWriter, req *ope
 		}
 		err = classify(ctx, sctx, t, err)
 		t.breaker.Record(!providers.IsRetryable(err))
+		done(err)
 		return result{}, err, false
 	}
 	defer st.Close()
+	// The attempt's latency and outcome are measured to the first token: from
+	// here on the target is committed and only in-band errors remain.
+	done(nil)
+	telemetry.ObserveWithTrace(ctx, g.m.TTFT.WithLabelValues(t.name), time.Since(start).Seconds())
 
 	setRouteHeaders(w, t, attempt)
 	h := w.Header()
@@ -223,6 +237,42 @@ func classify(clientCtx, attemptCtx context.Context, t *target, err error) error
 		return &providers.Error{Provider: t.provider.Name(), Message: err.Error(), Retryable: true}
 	}
 	return err
+}
+
+// startAttempt opens a span for one upstream attempt and returns a function
+// that records its outcome in the span and in attempt metrics.
+func (g *Gateway) startAttempt(ctx context.Context, t *target, attempt int) (context.Context, func(error)) {
+	ctx, span := g.tracer.Start(ctx, "upstream.attempt", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
+		attribute.String("gen_ai.system", t.provider.Name()),
+		attribute.String("gen_ai.request.model", t.model),
+		attribute.String("gateway.target", t.name),
+		attribute.Int("gateway.attempt", attempt),
+	))
+	begin := time.Now()
+	return ctx, func(err error) {
+		outcome := attemptOutcome(err)
+		g.m.Attempts.WithLabelValues(t.name, outcome).Inc()
+		g.m.AttemptDuration.WithLabelValues(t.name, outcome).Observe(time.Since(begin).Seconds())
+		span.SetAttributes(attribute.String("gateway.outcome", outcome))
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, outcome)
+		}
+		span.End()
+	}
+}
+
+func attemptOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "success"
+	case errors.Is(err, errClientGone):
+		return "client_gone"
+	case providers.IsRetryable(err):
+		return "retryable_error"
+	default:
+		return "client_error"
+	}
 }
 
 func setRouteHeaders(w http.ResponseWriter, t *target, attempt int) {

@@ -168,3 +168,31 @@ teams: [{id: t, monthly_budget_usd: 0.05, soft_limit_pct: 50, keys: [{id: k, has
 		t.Fatalf("6th request: %d %s", resp.StatusCode, body)
 	}
 }
+
+func TestMetricsExposed(t *testing.T) {
+	h := newHarness(t, `
+providers: {a: {type: openai, base_url: "{{upstream:a}}"}}
+routes: {m: {targets: [a/x]}}
+pricing: {a/x: {input: 1000, output: 1000}}
+teams: [{id: t, keys: [{id: k, hash: "{{hash}}"}]}]
+`, map[string]http.Handler{"a": okUpstream("hi")})
+	h.post(chatBody)
+
+	resp, err := http.Get(h.srv.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	for _, want := range []string{
+		`gateway_requests_total{model="m",status="200",team="t"} 1`,
+		`gateway_tokens_total{direction="output",target="a/x",team="t"} 2`,
+		`gateway_upstream_attempts_total{outcome="success",target="a/x"} 1`,
+		`gateway_circuit_state{target="a/x"} 0`,
+		`gateway_cost_usd_total{target="a/x",team="t"} 0.007`,
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("metrics missing %s", want)
+		}
+	}
+}
