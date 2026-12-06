@@ -28,12 +28,15 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 ## Running the stack
 
-`make up` builds one image with every binary and starts the services below. The compose gateway reads `deploy/gateway.yaml`.
+`make up` builds one image with every binary and starts the services below. Both gateway replicas read `deploy/gateway.yaml` and share Redis and Postgres.
 
 | Service | Host port | Notes |
 |---|---|---|
-| gateway | 8080 | `/v1/chat/completions`, `/v1/models`, `/admin/...`, `/metrics`, `/healthz`, `/readyz` |
+| lb | 8000 | nginx over both replicas (`deploy/nginx/gateway-lb.conf`); use this for clients. `/lb/healthz` is nginx's own |
+| gateway | 8080 | replica 1, direct: `/v1/chat/completions`, `/v1/models`, `/admin/...`, `/metrics`, `/healthz`, `/readyz` |
+| gateway-2 | 8081 | replica 2, direct; same routes |
 | mock | 9000 | fault injection at `/admin/faults` |
+| mock-b | 9001 | second mock, the fallback of the load-test `bench` route |
 | redis | 6380 | container port 6379 |
 | postgres | 5433 | container port 5432; user, password and database `gateway`; data in the `pgdata` volume |
 | prometheus | 9090 | loads `deploy/prometheus/alerts.yml` |
@@ -41,6 +44,16 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 | jaeger | 16686 | UI; the gateway exports OTLP to `jaeger:4318` inside the network |
 
 Local dev keys (hashes in both config files): `gw-dev-search`, `gw-dev-support`.
+
+### Load balancer
+
+`lb` round-robins requests over the two replicas, which hold no state of their own. It is set up for SSE and failover:
+
+- **Streaming:** `proxy_buffering off` (the gateway also sends `X-Accel-Buffering: no` on streams), HTTP/1.1 keepalive to the replicas, and a 180s read timeout, longer than the gateway's `timeouts.total`, so the gateway decides when a stream ends.
+- **Passive health checks:** a replica that refuses or times out a connection is taken out for 10s (`max_fails=1 fail_timeout=10s`) and that request goes to the other replica. A request that reached a replica is never resent, and a gateway 502 (every provider failed) is passed to the client, not retried. Replica names are re-resolved every 10s, so a stopped replica drops out and a restarted one comes back.
+- **Headers:** `traceparent` and every other request header pass through; the client's `X-Request-Id` is kept (or one is generated), returned, and logged next to the replica's `X-Gateway-Request-Id` and the upstream address.
+
+Load tests and per-replica checks use 8080 and 8081 directly, so a measurement never includes the extra hop by accident. To watch failover, stop a replica (`docker compose -f deploy/docker-compose.yml stop gateway`) while sending traffic to 8000, then `start` it again.
 
 The compose gateway runs with `store: postgres`: teams, keys and the usage ledger are in Postgres, and the teams in `deploy/gateway.yaml` are seeded into it on every start, so the dev and load-test keys keep working. YAML is a first-boot seed in postgres mode: only teams and keys whose IDs are absent are inserted, so admin changes survive restarts, and editing an existing team in the file has no effect (change it with `PATCH /admin/teams/{id}`, or drop the `pgdata` volume to start over). Its admin token is `gw-dev-admin`, set in `deploy/docker-compose.yml`. It is for this local stack only; never reuse it anywhere else.
 

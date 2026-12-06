@@ -23,22 +23,26 @@
 
 ## Commit Format
 
-The history uses plain imperative subjects, not Conventional Commits:
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
 
 ```
-Add fallback routing with retries and circuit breakers
-Add monthly team budgets with reserve-then-settle accounting
-Document architecture, quickstart and design decisions
+feat(router): add fallback routing with retries and circuit breakers
+fix(gateway): bound each client write so a stalled reader cannot outlive its hold
+docs(bench): publish load-test results and benchmark write-up
 ```
 
-- **Subject:** imperative mood, sentence case, no type prefix, no trailing period, about 70 characters at most.
+- **Subject:** `type(scope): description`. The description is imperative and lowercase, with no trailing period; the whole subject is about 72 characters at most.
+- **Types:** `feat` (new behaviour), `fix` (a bug), `perf`, `refactor`, `test` (tests only), `docs`, `build` (dependencies, Dockerfile), `ci`, `chore` (config, tooling and housekeeping).
+- **Scope:** optional; the package or area changed, such as `router`, `budget`, `ratelimit`, `gateway`, `store`, `admin`, `deploy`, `grafana`, `loadtest`, `deps`. Leave it out when a change spans several.
+- **Breaking changes:** `!` after the type or scope, plus a `BREAKING CHANGE:` footer saying what to change, for example in config or the API.
 - **Body:** after a blank line, wrapped at about 72 columns. Say what changed and why, in prose. Name the mechanism (for example "reserve-then-settle", "all or none") rather than listing files.
 - **Trailer:** commits written with an AI agent end with a `Co-Authored-By:` line, as every commit in the history does.
+- **Pull requests:** the title follows the same format as the subject.
 
 Example:
 
 ```
-Add distributed RPM/TPM rate limits with Redis token buckets
+feat(ratelimit): add distributed RPM/TPM limits with Redis token buckets
 
 A Lua script atomically checks and charges every bucket a request
 draws from (team and key, requests and tokens): all or none, using

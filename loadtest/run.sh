@@ -6,7 +6,8 @@
 #   ./loadtest/run.sh overhead        # one test: overhead | failover | ablation | host | ratelimit
 #
 # Environment: RATES, STAGE (overhead), RATE, DURATION (failover),
-# N, R, BUDGET_N, RUNS (ratelimit). See loadtest/README.md.
+# N, R, BUDGET_N, RUNS (ratelimit), LABEL (result-name suffix for overhead and
+# ratelimit). See loadtest/README.md.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -143,7 +144,7 @@ ratelimit() {
   for i in $(seq 1 "${RUNS:-3}"); do
     redis_del 'rl:{limited}:*'
     redis_del 'budget:{budget}:*'
-    run_k6 "ratelimit-$i" -e RUN="$i" loadtest/ratelimit.js
+    run_k6 "ratelimit-$i${LABEL:+-$LABEL}" -e RUN="$i${LABEL:+-$LABEL}" loadtest/ratelimit.js
     # Every hold must be settled: reserved back to 0, spent <= limit.
     echo "budget:{budget}:$month after run $i: $(redis_cli HGETALL "budget:{budget}:$month" | paste -sd' ' -)" | tee -a "$TIMES"
   done

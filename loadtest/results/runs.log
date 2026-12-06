@@ -29,3 +29,12 @@ failover-slow-least-latency-v2  2026-12-05T23:09:39Z  2026-12-05T23:10:19Z  exit
 host least-latency: breaker transitions: 
 failover-slow-hedge-v2  2026-12-05T23:10:19Z  2026-12-05T23:10:59Z  exit=0
 host hedge: breaker transitions: 
+overhead-final  2026-12-05T23:23:32Z  2026-12-05T23:35:22Z  exit=0
+overhead-saturation-final  2026-12-05T23:35:22Z  2026-12-05T23:38:53Z  exit=99
+overhead-lb-final  2026-12-05T23:38:53Z  2026-12-05T23:41:23Z  exit=0
+ratelimit-1-final  2026-12-05T23:41:23Z  2026-12-05T23:41:23Z  exit=0
+budget:{budget}:2026-12 after run 1: reserved 0 spent 9696
+ratelimit-2-final  2026-12-05T23:41:24Z  2026-12-05T23:41:24Z  exit=0
+budget:{budget}:2026-12 after run 2: reserved 0 spent 9696
+ratelimit-3-final  2026-12-05T23:41:24Z  2026-12-05T23:41:24Z  exit=0
+budget:{budget}:2026-12 after run 3: reserved 0 spent 9696

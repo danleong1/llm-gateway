@@ -126,10 +126,16 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		g.budgets = budget.NewMonthly(opts.Redis, cfg.Budget.HoldTTL)
 	}
 	// Only these targets can ever be resolved, so breakers and target labels
-	// stay bounded by config; their state shows in metrics before the first request.
+	// stay bounded by config; their state and counters show in metrics before
+	// the first request, so rate() sees an outage's first failures.
 	for _, name := range cfg.Targets() {
 		prov, model, _ := config.SplitTarget(name)
 		g.targets[name] = target{name: name, provider: ps[prov], model: model, breaker: g.newBreaker(name), latency: router.NewLatency()}
+		for _, outcome := range attemptOutcomes {
+			g.m.Attempts.WithLabelValues(name, outcome)
+		}
+		g.m.Failovers.WithLabelValues(name)
+		g.m.Hedges.WithLabelValues(name)
 	}
 	return g, nil
 }

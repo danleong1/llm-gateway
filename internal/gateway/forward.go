@@ -428,18 +428,28 @@ func (g *Gateway) startAttempt(ctx context.Context, t *target, attempt int, stre
 	}
 }
 
+const (
+	outcomeSuccess        = "success"
+	outcomeClientGone     = "client_gone"
+	outcomeLostRace       = "lost_race"
+	outcomeRetryableError = "retryable_error"
+	outcomeClientError    = "client_error"
+)
+
+var attemptOutcomes = []string{outcomeSuccess, outcomeClientGone, outcomeLostRace, outcomeRetryableError, outcomeClientError}
+
 func attemptOutcome(err error) string {
 	switch {
 	case err == nil:
-		return "success"
+		return outcomeSuccess
 	case errors.Is(err, errClientGone):
-		return "client_gone"
+		return outcomeClientGone
 	case errors.Is(err, errLostRace):
-		return "lost_race"
+		return outcomeLostRace
 	case providers.IsRetryable(err):
-		return "retryable_error"
+		return outcomeRetryableError
 	default:
-		return "client_error"
+		return outcomeClientError
 	}
 }
 

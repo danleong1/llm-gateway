@@ -1,8 +1,23 @@
 # llm-gateway
 
+[![CI](https://github.com/danleong1/llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/danleong1/llm-gateway/actions/workflows/ci.yml)
+
 A self-hosted gateway that every LLM request in an organization runs through.
 
 Clients talk to one **OpenAI-compatible** endpoint. The gateway authenticates the caller with a virtual API key, enforces **per-team rate limits and budgets**, routes the request to a provider (**OpenAI, Anthropic, or a local Ollama model**), **fails over** when a provider is slow or down, and records **metrics and traces** for every request.
+
+## Highlights
+
+- **Rate limits and budgets that hold across replicas.** One Redis Lua script charges every bucket a request draws from, all or none, on Redis server time; budgets reserve the worst case and settle the real cost. In load tests, 200 concurrent requests over two replicas against a 25 RPM key admitted exactly 25 in every run, and a $0.01 budget never overspent ([benchmarks](docs/BENCHMARKS.md#0-final-build)).
+- **Failover that was measured, broken and fixed.** Load tests found that a tumbling breaker window let a mid-window outage fail 465 requests over 2.9 s. With a sliding window and a consecutive-failures trip it is cut off after 20 requests (0.1 s), with 0 failed requests; with 30% primary errors, 100% of requests succeed at 1.30x upstream load ([section 2b](docs/BENCHMARKS.md#2b-failover-after-the-breaker-and-retry-budget-changes-v2)).
+- **About a millisecond of overhead.** At 100 to 3,000 req/s the full path (auth, two Lua admission calls, settlement, a ledger row, a trace) adds at most 1.38 ms p50 and 4.80 ms p99, with 0 failed requests in 396,008.
+- **Streaming done carefully.** Failover until the first chunk, then the response is committed and errors go in-band as SSE events; hedged requests and `least_latency` routing for slow providers.
+- **Observability as code.** `make up` starts two replicas behind nginx with a provisioned Grafana dashboard, Prometheus SLO burn-rate alerts and Jaeger traces with a span per upstream attempt.
+- **Tested for races.** Concurrency tests show racing requests cannot over-admit limits or overcommit budgets; `go test -race` and golangci-lint run in CI.
+
+![Grafana during a provider outage: the primary's breaker opens, traffic moves to the fallback, and no request fails](docs/images/failover-demo.gif)
+
+*The primary mock returns 503 for every request for 40 s while k6 sends 80 req/s through the load balancer. The breaker opens on both replicas, traffic moves to the fallback, the 5xx rate stays at 0%, and after the mock heals half-open probes close the breaker. Replayed from the recorded Prometheus data, one frame per 4 s.*
 
 ## Why
 
@@ -19,9 +34,10 @@ A gateway solves these once, in infrastructure, instead of in every service.
 
 ```mermaid
 flowchart LR
-    C[Client / OpenAI SDK] -->|HTTP + SSE| A
+    C[Client / OpenAI SDK] -->|HTTP + SSE| LB[nginx load balancer]
+    LB -->|round robin, passive health checks| A
 
-    subgraph GW[Gateway replica, stateless]
+    subgraph GW[Gateway replicas x2, stateless]
       A[Auth: hashed virtual key] --> L[Rate limits: RPM / TPM]
       L --> B[Budget hold]
       B --> R[Router: target chain]
@@ -57,11 +73,11 @@ Requirements: Go 1.26+, Docker, and [Ollama](https://ollama.com) on the host.
 
 ```bash
 ollama pull llama3.2
-make up          # gateway, mock provider, Redis, Postgres, Prometheus, Grafana, Jaeger
+make up          # 2 gateway replicas behind nginx, mock providers, Redis, Postgres, Prometheus, Grafana, Jaeger
 ```
 
 ```bash
-curl localhost:8080/v1/chat/completions \
+curl localhost:8000/v1/chat/completions \
   -H "Authorization: Bearer gw-dev-search" \
   -d '{"model": "local", "messages": [{"role": "user", "content": "Hello!"}]}'
 ```
@@ -70,7 +86,7 @@ Any OpenAI SDK works unmodified:
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://localhost:8080/v1", api_key="gw-dev-search")
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="gw-dev-search")
 for chunk in client.chat.completions.create(model="local", stream=True,
         messages=[{"role": "user", "content": "Count to five"}]):
     print(chunk.choices[0].delta.content or "", end="")
@@ -78,7 +94,8 @@ for chunk in client.chat.completions.create(model="local", stream=True,
 
 | | |
 |---|---|
-| Gateway | http://localhost:8080 |
+| Gateway (load balancer over both replicas) | http://localhost:8000 |
+| Replicas, direct (load tests, per-replica checks) | http://localhost:8080, http://localhost:8081 |
 | Grafana dashboard | http://localhost:3000/d/llm-gateway |
 | Jaeger traces | http://localhost:16686 |
 | Prometheus | http://localhost:9090 |
@@ -96,12 +113,20 @@ The `demo` route sends traffic to the mock provider first and falls back to Olla
 
 The script makes the mock fail every request. The first 20 requests show `X-Gateway-Attempts: 2` (the mock failed, Ollama served). Then the mock's circuit breaker opens and requests go straight to Ollama (`attempts: 1`). After the mock recovers and the open period ends, half-open probes close the breaker and traffic returns to the mock. Every step shows up in Grafana and Jaeger.
 
+The same episode under load (the `bench` route, mock to mock-b, 80 req/s through the load balancer): upstream attempts move from the primary to the fallback and back, the breaker is open for about 45 s, and the 5xx rate stays at 0%.
+
+![Grafana: upstream attempts, failovers and circuit breaker state during a 40-second outage of the primary](docs/images/grafana-failover.png)
+
+A request caught before the breaker opened has two `upstream.attempt` spans in Jaeger: a 503 from the primary (`gateway.outcome = retryable_error`), then the fallback, which served it.
+
+![Jaeger trace of one request: admission, a failed attempt on mock/mock-large, a successful attempt on mock-b/mock-large, settlement](docs/images/jaeger-failover-trace.png)
+
 ## Benchmarks
 
 Measured with k6 on one laptop against the compose stack, with a zero-latency mock upstream ([full results and method](docs/BENCHMARKS.md), scripts in [`loadtest/`](loadtest/README.md)):
 
-- **Overhead:** at 100 to 3,000 req/s the gateway adds at most 1.0 ms p50 and 7.6 ms p99 over calling the upstream directly, with 0 errors in 396k requests.
-- **Distributed limits:** 200 concurrent requests split across two replicas against a 25 RPM key admit exactly 25, every run; budgets never overspend.
+- **Overhead (final build):** at 100 to 3,000 req/s the gateway adds at most 1.38 ms p50 and 4.80 ms p99 over calling the upstream directly, with 0 failed requests in 396,008. Through the nginx load balancer at 1,000 req/s: 0.02 ms p50 and 0.07 ms p99 (non-streaming). Streaming tops out between 4,000 and 5,000 req/s on the laptop.
+- **Distributed limits:** 200 concurrent requests split across two replicas against a 25 RPM key admit exactly 25, in 3 of 3 runs on the first build and 3 of 3 on the final one; a $0.01 budget never overspends (9,696 of 10,000 micro-dollars, every hold settled).
 - **Failover:** with 30% primary errors and a healthy fallback, 100% of requests succeed at 1.30x upstream load (90.3% at 1.20x before the first failover stopped counting as a retry); a primary that goes down mid-window is cut off after 20 requests (0.1 s at 200 req/s, against 2.9 s and 465 failed requests with the old tumbling window), with 0 failed requests.
 - **Routing:** with a primary that takes 200 ms, `least_latency` serves 99.97% of requests from the fast fallback (p99 3.9 ms against 214 ms).
 
@@ -139,6 +164,22 @@ go run ./cmd/gwctl team create ml -rpm 60 -budget-usd 25
 go run ./cmd/gwctl key create ml -name laptop    # the key is shown once
 go run ./cmd/gwctl usage ml -group-by day
 go run ./cmd/gwctl key revoke key_...
+```
+
+Usage comes from the Postgres ledger, one row per request. After the load tests, the load-test team's month so far (output trimmed):
+
+```console
+$ go run ./cmd/gwctl usage loadtest -group-by model
+{
+  "team_id": "loadtest",
+  "group_by": "model",
+  "data": [
+    { "group": "mock-b/mock-large", "requests": 3691, "prompt_tokens": 47671, "completion_tokens": 117674, "cost_micros": 1908123 },
+    { "group": "mock/mock-large", "requests": 846415, "prompt_tokens": 1173250, "completion_tokens": 17256096, "cost_micros": 262361190 }
+  ],
+  "total": { "requests": 850106, "prompt_tokens": 1220921, "completion_tokens": 17373770, "cost_micros": 264269313 },
+  ...
+}
 ```
 
 | Route | |
@@ -180,6 +221,26 @@ A revoked key or changed limit applies on the next request at the replica that h
 - **Alerts:** multi-window burn-rate alerts for a 99.5% availability SLO, an alert when a circuit stays open, and a near-budget alert.
 - **Logs:** one JSON access line per request with IDs, tokens and cost. Prompts and completions are never logged.
 
+The dashboard (`deploy/grafana/dashboards/llm-gateway.json`) during seven minutes of mixed streaming and non-streaming traffic, with a rate-limit and budget burst at 23:44 and the outage above at 23:45:
+
+![Grafana dashboard: traffic, latency, upstream attempts, circuit state, spend, rejections and tokens per target](docs/images/grafana-overview.png)
+
+The SLO alerts are Prometheus rules (`deploy/prometheus/alerts.yml`): a page when the error budget burns 14.4x too fast over both 1 h and 5 m, a ticket at 6x over 6 h and 30 m. Here the near-budget alert fires for the load-test team whose $0.01 budget the burst used up:
+
+![Prometheus alerts: the multi-window fast-burn rule, slow-burn, circuit-open, and a firing near-budget alert](docs/images/prometheus-alerts.png)
+
+## How this compares
+
+Mature gateways already do this job, with more breadth. [LiteLLM](https://github.com/BerriAI/litellm), [Bifrost](https://github.com/maximhq/bifrost), [Envoy AI Gateway](https://github.com/envoyproxy/ai-gateway) and [Portkey](https://github.com/Portkey-AI/gateway) support many more providers and offer some mix of response caching, guardrails, prompt management and admin UIs. This gateway has two adapter types (OpenAI-compatible and Anthropic), no cache, no guardrails and no UI.
+
+What it does instead is go deep on the parts that are easy to get subtly wrong once there is more than one replica, and back each with tests and measurements:
+
+- **Distributed limits and budgets:** all-or-none admission in one Lua script on Redis time, reserve-then-settle budgets with orphaned-hold recovery, and a Postgres ledger that reconciles Redis. Concurrency tests and the two-replica load test pin the behaviour.
+- **Failover with numbers:** breaker, retry budget, hedging and routing strategies, each measured under load, including the ablations and the two bugs the measurements found ([BENCHMARKS](docs/BENCHMARKS.md)).
+- **Observability as code:** metrics, traces, the dashboard and the SLO alerts live in this repo and come up with `make up`.
+
+Pick one of the projects above if you need many providers, caching, guardrails or a UI for non-engineers. Read this one for how the distributed parts work and how they were checked.
+
 ## Development
 
 ```bash
@@ -205,4 +266,4 @@ Contributing: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for setup and workflo
 - [x] Tool calling through the Anthropic adapter
 - [x] Release budget holds orphaned by a crashed replica
 - [x] Weighted and latency-aware routing, hedged requests
-- [ ] Multiple gateway replicas behind a load balancer in compose
+- [x] Multiple gateway replicas behind a load balancer in compose

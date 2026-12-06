@@ -301,6 +301,28 @@ teams: [{id: t, monthly_budget_usd: 0.05, soft_limit_pct: 50, keys: [{id: k, has
 	}
 }
 
+// Prometheus rate() cannot see the increment that creates a series, so the
+// first failovers of an outage would vanish from the dashboard.
+func TestCountersExistBeforeFirstIncrement(t *testing.T) {
+	h := newHarness(t, `
+providers: {a: {type: openai, base_url: "{{upstream:a}}"}}
+routes: {m: {targets: [a/x]}}
+teams: [{id: t, keys: [{id: k, hash: "{{hash}}"}]}]
+`, map[string]http.Handler{"a": okUpstream("hi")})
+
+	metrics := h.metrics()
+	for _, want := range []string{
+		`gateway_failovers_total{from="a/x"} 0`,
+		`gateway_hedges_total{target="a/x"} 0`,
+		`gateway_upstream_attempts_total{outcome="retryable_error",target="a/x"} 0`,
+		`gateway_upstream_attempts_total{outcome="success",target="a/x"} 0`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Errorf("metrics missing %s before any request", want)
+		}
+	}
+}
+
 func TestMetricsExposed(t *testing.T) {
 	h := newHarness(t, `
 providers: {a: {type: openai, base_url: "{{upstream:a}}"}}
