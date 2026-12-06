@@ -154,4 +154,4 @@ When rules conflict: **Security > Correctness > Scope > Style**
 
 ## Commit Format
 
-Imperative, sentence-case subject with no prefix and no trailing period, for example `Add fallback routing with retries and circuit breakers`. Details and the git workflow: [COMMITTING.md](COMMITTING.md).
+[Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `type(scope): description`, imperative and lowercase with no trailing period, for example `feat(router): add fallback routing with retries and circuit breakers`. PR titles use the same format. Types, scopes and the git workflow: [COMMITTING.md](COMMITTING.md).
