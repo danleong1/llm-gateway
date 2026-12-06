@@ -138,3 +138,33 @@ teams: [{id: t, tpm: 100, keys: [{id: k, hash: "{{hash}}"}]}]
 		}
 	}
 }
+
+func TestBudgetHoldsAndSettles(t *testing.T) {
+	// $1000 per 1M tokens = 1000 micro-dollars per token. Each request holds
+	// ~17 tokens (17,000 µ$) and settles at the 7 tokens actually used (7,000 µ$).
+	h := newHarness(t, `
+providers: {a: {type: openai, base_url: "{{upstream:a}}"}}
+routes: {m: {targets: [a/x]}}
+pricing: {a/x: {input: 1000, output: 1000}}
+teams: [{id: t, monthly_budget_usd: 0.05, soft_limit_pct: 50, keys: [{id: k, hash: "{{hash}}"}]}]
+`, map[string]http.Handler{"a": okUpstream("hi")})
+
+	for i := 0; i < 5; i++ {
+		resp, body := h.post(chatBody)
+		if resp.StatusCode != 200 {
+			t.Fatalf("request %d: %d %s", i, resp.StatusCode, body)
+		}
+		warned := resp.Header.Get("X-Gateway-Budget-Warning") != ""
+		if i == 0 && warned {
+			t.Error("first request should not warn")
+		}
+		if i == 4 && !warned {
+			t.Error("request past the soft limit should warn")
+		}
+	}
+	// spent 35,000 + hold 17,000 > 50,000
+	resp, body := h.post(chatBody)
+	if resp.StatusCode != http.StatusPaymentRequired || !strings.Contains(body, "budget_exceeded") {
+		t.Fatalf("6th request: %d %s", resp.StatusCode, body)
+	}
+}

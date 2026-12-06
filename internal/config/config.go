@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/danleong1/llm-gateway/internal/pricing"
 	"gopkg.in/yaml.v3"
 )
 
@@ -19,6 +20,7 @@ type Config struct {
 	Timeouts  Timeouts                  `yaml:"timeouts"`
 	Teams     []Team                    `yaml:"teams"`
 	Redis     Redis                     `yaml:"redis"`
+	Pricing   pricing.Table             `yaml:"pricing"` // keyed by "provider/model"
 }
 
 type Redis struct {
@@ -30,11 +32,18 @@ type Redis struct {
 
 // Team owns API keys. Its limits are shared by all of its keys.
 type Team struct {
-	ID   string `yaml:"id"`
-	RPM  int    `yaml:"rpm"` // requests per minute; 0 = unlimited
-	TPM  int    `yaml:"tpm"` // tokens per minute; 0 = unlimited
-	Keys []Key  `yaml:"keys"`
+	ID  string `yaml:"id"`
+	RPM int    `yaml:"rpm"` // requests per minute; 0 = unlimited
+	TPM int    `yaml:"tpm"` // tokens per minute; 0 = unlimited
+
+	MonthlyBudgetUSD float64 `yaml:"monthly_budget_usd"` // 0 = unlimited
+	SoftLimitPct     int     `yaml:"soft_limit_pct"`     // warn once spend passes this share
+
+	Keys []Key `yaml:"keys"`
 }
+
+// BudgetMicros is the monthly budget in micro-dollars.
+func (t *Team) BudgetMicros() int64 { return int64(t.MonthlyBudgetUSD * 1_000_000) }
 
 // Key is a virtual API key. Only its SHA-256 hash is stored.
 type Key struct {
@@ -140,6 +149,14 @@ func (c *Config) validate() error {
 			return fmt.Errorf("duplicate team %q", t.ID)
 		}
 		seen[t.ID] = true
+		if t.SoftLimitPct < 0 || t.SoftLimitPct > 100 {
+			return fmt.Errorf("team %q: soft_limit_pct must be 0-100", t.ID)
+		}
+	}
+	for t := range c.Pricing {
+		if err := c.checkTarget(t); err != nil {
+			return fmt.Errorf("pricing: %w", err)
+		}
 	}
 	for name, r := range c.Routes {
 		if len(r.Targets) == 0 {

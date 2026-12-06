@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/danleong1/llm-gateway/internal/auth"
+	"github.com/danleong1/llm-gateway/internal/budget"
 	"github.com/danleong1/llm-gateway/internal/config"
 	"github.com/danleong1/llm-gateway/internal/providers"
 	"github.com/danleong1/llm-gateway/internal/providers/anthropic"
@@ -27,6 +28,7 @@ type Gateway struct {
 	auth      *auth.Authenticator
 	providers map[string]providers.Provider
 	limiter   *ratelimit.Limiter // nil when Redis is not configured
+	budgets   *budget.Monthly    // nil when Redis is not configured
 	log       *slog.Logger
 }
 
@@ -56,6 +58,7 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 	g := &Gateway{cfg: cfg, auth: authn, providers: ps, log: opts.Logger}
 	if opts.Redis != nil {
 		g.limiter = ratelimit.New(opts.Redis)
+		g.budgets = budget.NewMonthly(opts.Redis)
 	}
 	return g, nil
 }
